@@ -1,0 +1,47 @@
+# One command: docker compose up --build   ->  http://localhost:8080
+services:
+  db:
+    image: pgvector/pgvector:pg15          # PostgreSQL 15 + pgvector, as pragmati-core-pg15
+    environment:
+      POSTGRES_USER: pragmati
+      POSTGRES_PASSWORD: pragmati
+      POSTGRES_DB: pragmati
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pragmati"]
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:7.2-alpine                # pragmati-redis-broker: queue + content-hash cache
+    ports: ["6379:6379"]
+
+  seed:
+    build: .
+    command: ["python", "-m", "seed.seed"]
+    environment: &env
+      APP_DSN: postgresql://pragmati_app:pragmati_app@db:5432/pragmati
+      OWNER_DSN: postgresql://pragmati:pragmati@db:5432/pragmati
+      REDIS_URL: redis://redis:6379/0
+      SIM_LLM_LATENCY_MS: "400"
+    depends_on:
+      db: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    build: .
+    environment: *env
+    ports: ["8080:8080"]
+    depends_on:
+      seed: { condition: service_completed_successfully }
+      redis: { condition: service_started }
+
+  worker:
+    build: .
+    command: ["python", "-m", "app.worker"]
+    environment: *env
+    deploy:
+      replicas: 3                          # 3 parallel CVs; scale with: docker compose up --scale worker=6
+    depends_on:
+      seed: { condition: service_completed_successfully }
+      redis: { condition: service_started }
