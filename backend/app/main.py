@@ -23,11 +23,13 @@ from pydantic import BaseModel, Field
 
 from . import audit, telemetry
 from .anonymize import build_blind_profile, verify_profile
-from .config import APPROVAL_SLA_HOURS, GUEST_LINK_HOURS, QUEUE_KEY
+from .config import APPROVAL_SLA_HOURS, GUEST_LINK_HOURS, LOCK_REVIEW_HOURS, QUEUE_KEY
+from .core import finops
 from .core import screening as sc
 from .core.embedding import embed
 from .db import Ctx, raw, tx
 from .ports import llm
+from .ports.bench_erp import ICT, MockBenchErpAdapter
 from .ports.position_budget import BudgetError, for_mode
 
 app = FastAPI(title="Pragmati TalentFlow W3 Prototype", version="0.3.0")
@@ -78,14 +80,21 @@ def actors():
 @app.get(API + "/session")
 def session(ctx: Ctx = Depends(get_ctx)):
     with tx(ctx) as cur:
-        cur.execute("SELECT name FROM tenants WHERE tenant_id=%s", (ctx.tenant_id,))
+        cur.execute("SELECT name, settings FROM tenants WHERE tenant_id=%s", (ctx.tenant_id,))
         t = cur.fetchone()
         cur.execute("SELECT display_name, has_paid_seat FROM users WHERE user_id=%s", (ctx.actor_id,))
         u = cur.fetchone()
-    return {**ctx.__dict__, "tenant_name": t["name"], "display_name": u["display_name"],
+    return {**ctx.__dict__, "tenant_name": t["name"], "settings": t["settings"],
+            "display_name": u["display_name"],
             "has_paid_seat": u["has_paid_seat"],
             "llm_outage_simulated": bool(llm.r().exists(llm.outage_key(ctx.tenant_id))),
             "circuit_open": llm.CircuitBreaker(ctx.tenant_id).is_open()}
+
+
+def _settings(cur, tenant_id: str) -> dict:
+    cur.execute("SELECT settings FROM tenants WHERE tenant_id=%s", (tenant_id,))
+    row = cur.fetchone()
+    return (row and row["settings"]) or {}
 
 
 # ================================================================== CB-F1 requisitions & approvals
@@ -97,6 +106,7 @@ class ReqIn(BaseModel):
     min_years: float = 0
     position_ref: Optional[str] = None      # hcm_coupled only
     client_pod_id: Optional[str] = None     # standalone only
+    offer_salary_vnd: Optional[int] = None  # hcm_coupled only, checked against the budget band
 
 
 @app.get(API + "/hcm/positions")
@@ -130,6 +140,7 @@ def create_requisition(body: ReqIn, ctx: Ctx = Depends(get_ctx)):
         try:
             check = adapter.check(cur, ctx.tenant_id, body.position_ref,
                                   pod if ctx.tenant_mode == "standalone" else None)
+            check.update(adapter.check_offer(cur, body.position_ref, body.offer_salary_vnd))
         except BudgetError as e:
             telemetry.emit(ctx, "req.budget_checked", {"adapter": adapter.name, "ok": False, "error_code": e.code})
             err(422, e.code, str(e))
@@ -138,12 +149,12 @@ def create_requisition(body: ReqIn, ctx: Ctx = Depends(get_ctx)):
         cur.execute(
             "INSERT INTO requisitions (tenant_id, requisition_code, job_title, jd_text, required_skills, min_years, "
             "client_pod_id, hcm_position_ref, hcm_org_unit_ref, budget_check, confidentiality_tier, approval_policy_id, "
-            "status, created_by) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING requisition_id",
+            "status, created_by, offer_salary_vnd) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING requisition_id",
             (ctx.tenant_id, body.requisition_code, body.job_title, body.jd_text,
              [s.strip() for s in body.required_skills if s.strip()], body.min_years,
              pod if ctx.tenant_mode == "standalone" else None, check.get("position_ref"), check.get("org_unit_ref"),
              json.dumps(check), check.get("confidentiality_tier", "standard"), pol and pol["policy_id"],
-             "PENDING_APPROVAL" if pol else "OPEN", ctx.actor_id))
+             "PENDING_APPROVAL" if pol else "OPEN", ctx.actor_id, body.offer_salary_vnd))
         req_id = cur.fetchone()["requisition_id"]
         n_tasks = 0
         if pol:
@@ -207,17 +218,54 @@ class ReqPatch(BaseModel):
     job_title: Optional[str] = None
     required_skills: Optional[List[str]] = None
     min_years: Optional[float] = None
+    offer_salary_vnd: Optional[int] = None
+
+
+def _freeze(cur, ctx: Ctx, r: dict, changes: dict):
+    """v14.xlsm parity: editing what was approved re-locks the requisition and restarts the quorum."""
+    reason = "Changed after approval: " + ", ".join(f"{k} {v[0]} -> {v[1]}" for k, v in changes.items())
+    cur.execute("UPDATE requisitions SET status='FROZEN', frozen_reason=%s WHERE requisition_id=%s",
+                (reason, r["requisition_id"]))
+    cur.execute("UPDATE approval_tasks SET status=CASE WHEN depends_on='{}' THEN 'PENDING' ELSE 'WAITING' END, "
+                "decided_at=NULL, decided_by=NULL, decided_via=NULL, decision_comment=NULL, escalated_at=NULL, "
+                "created_at=now(), due_at=now() + make_interval(hours => %s) WHERE requisition_id=%s",
+                (APPROVAL_SLA_HOURS, r["requisition_id"]))
+    # links issued for the old terms must not approve the new ones
+    cur.execute("UPDATE guest_links SET revoked_at=now() WHERE purpose='approval' AND revoked_at IS NULL "
+                "AND scope->>'requisition_id'=%s", (r["requisition_id"],))
+    audit.write(cur, ctx, "requisition", r["requisition_id"], "AUTO_FROZEN",
+                {"changes": {k: {"from": v[0], "to": v[1]} for k, v in changes.items()}},
+                actor_id="system:approval-engine", actor_role="system")
 
 
 @app.patch(API + "/requisitions/{req_id}")
 def patch_requisition(req_id: str, body: ReqPatch, ctx: Ctx = Depends(get_ctx)):
     with tx(ctx) as cur:
         r = _load_req(cur, req_id)
-        cur.execute("UPDATE requisitions SET job_title=%s, required_skills=%s, min_years=%s WHERE requisition_id=%s",
-                    (body.job_title or r["job_title"], body.required_skills or r["required_skills"],
-                     body.min_years if body.min_years is not None else r["min_years"], req_id))
+        new = {"job_title": body.job_title or r["job_title"],
+               "required_skills": body.required_skills or r["required_skills"],
+               "min_years": float(body.min_years if body.min_years is not None else r["min_years"]),
+               "offer_salary_vnd": body.offer_salary_vnd or r["offer_salary_vnd"]}
+        try:
+            for_mode(ctx.tenant_mode).check_offer(cur, r["hcm_position_ref"], body.offer_salary_vnd)
+        except BudgetError as e:
+            telemetry.emit(ctx, "req.budget_checked", {"adapter": "PeopleCoreAdapter", "ok": False, "error_code": e.code})
+            err(422, e.code, str(e))
+        cur.execute("UPDATE requisitions SET job_title=%s, required_skills=%s, min_years=%s, offer_salary_vnd=%s "
+                    "WHERE requisition_id=%s", (*new.values(), req_id))
+        # Cosmetic title edits (case, punctuation) keep the approval; anything the approvers signed off does not.
+        norm = lambda x: sc.jd_norm_hash(x, [], 0)  # noqa: E731
+        changes = {k: (float(r[k]) if k == "min_years" else r[k], v) for k, v in new.items()
+                   if (norm(r[k]) != norm(v) if k == "job_title" else
+                       float(r[k]) != v if k == "min_years" else r[k] != v)}
+        cur.execute("SELECT count(*) AS n FROM approval_tasks WHERE requisition_id=%s AND status='APPROVED'", (req_id,))
+        frozen = bool(changes) and cur.fetchone()["n"] > 0
+        if frozen:
+            _freeze(cur, ctx, r, changes)
         audit.write(cur, ctx, "requisition", req_id, "JD_EDITED", body.model_dump(exclude_none=True))
-    return {"ok": True}
+    if frozen:
+        telemetry.emit(ctx, "req.frozen", {"requisition_id": req_id, "fields": sorted(changes)})
+    return {"ok": True, "frozen": frozen}
 
 
 class Decision(BaseModel):
@@ -254,7 +302,7 @@ def _decide(cur, ctx: Ctx, task_id: str, body: Decision, via: str, actor_id: str
         if cur.fetchone()["open"] == 0:
             req_status = "OPEN"
     if req_status:
-        cur.execute("UPDATE requisitions SET status=%s WHERE requisition_id=%s RETURNING "
+        cur.execute("UPDATE requisitions SET status=%s, frozen_reason=NULL WHERE requisition_id=%s RETURNING "
                     "extract(epoch from (now()-created_at))/3600 AS hrs", (req_status, t["requisition_id"]))
         cycle = float(cur.fetchone()["hrs"])
         audit.write(cur, ctx, "requisition", t["requisition_id"], "QUORUM_" + req_status, {},
@@ -360,6 +408,23 @@ def audit_bundle(req_id: str, ctx: Ctx = Depends(get_ctx)):
 
 
 # ================================================================== F4 screening
+def _cost_guard(ctx: Ctx, digests: List[str], confirm: bool) -> dict:
+    """Carbon Bank: confirm before spending more than $0.25. Silico: same estimate, no pop-up (tenant setting)."""
+    est = finops.estimate(llm.r(), ctx.tenant_id, digests)
+    with tx(ctx) as cur:
+        mode = _settings(cur, ctx.tenant_id).get("cost_guard", "confirm")
+    est["mode"] = mode
+    if est["over_threshold"] and mode == "confirm":
+        props = {k: est[k] for k in ("cached", "fresh", "estimated_cost_usd")}
+        if not confirm:
+            telemetry.emit(ctx, "finops.confirm_required", props)
+            raise HTTPException(status_code=409, detail={
+                "error_code": "ERR_COST_CONFIRM", "estimate": est,
+                "message": f"{est['fresh']} new CVs, estimated ${est['estimated_cost_usd']:.2f}. Confirm to continue."})
+        telemetry.emit(ctx, "finops.batch_confirmed", props)
+    return est
+
+
 def _enqueue(ctx: Ctx, req_id: str, app_ids: List[str], t0: float):
     with tx(ctx) as cur:
         r = _load_req(cur, req_id)
@@ -388,7 +453,8 @@ def _name_from_filename(fn: str) -> str:
 
 
 @app.post(API + "/requisitions/{req_id}/cvs", status_code=202)
-async def upload_cvs(req_id: str, files: List[UploadFile] = File(...), ctx: Ctx = Depends(get_ctx)):
+async def upload_cvs(req_id: str, files: List[UploadFile] = File(...), confirm_spend: bool = False,
+                     ctx: Ctx = Depends(get_ctx)):
     t0 = time.perf_counter()
     if len(files) > 150:
         err(413, "ERR_BATCH_TOO_LARGE", "Max 150 CVs per batch")
@@ -398,6 +464,8 @@ async def upload_cvs(req_id: str, files: List[UploadFile] = File(...), ctx: Ctx 
         r = _load_req(cur, req_id)
         if r["status"] != "OPEN":
             err(409, "ERR_REQ_NOT_OPEN", "Requisition must be approved (OPEN) before screening")
+    est = _cost_guard(ctx, [hashlib.sha256(d).hexdigest() for _, d in blobs], confirm_spend)
+    with tx(ctx) as cur:
         for fn, data in blobs:
             digest = hashlib.sha256(data).hexdigest()
             cand_id = "CAND-" + hashlib.sha256((ctx.tenant_id + digest).encode()).hexdigest()[:10]  # tenant-scoped
@@ -416,24 +484,28 @@ async def upload_cvs(req_id: str, files: List[UploadFile] = File(...), ctx: Ctx 
                                                       "source": "upload"}, ui_trigger="AsyncBatchDrawer.upload")
     unique = list(dict.fromkeys(app_ids))
     out = _enqueue(ctx, req_id, unique, t0)
+    out["estimate"] = est
     out["duplicates_merged"] = len(app_ids) - len(unique)   # same CV from two job boards -> one application
     return out
 
 
 @app.post(API + "/requisitions/{req_id}/screening-runs", status_code=202)
-def rerun(req_id: str, ctx: Ctx = Depends(get_ctx)):
+def rerun(req_id: str, confirm_spend: bool = False, ctx: Ctx = Depends(get_ctx)):
     t0 = time.perf_counter()
     with tx(ctx) as cur:
         r = _load_req(cur, req_id)
         if r["status"] != "OPEN":
             err(409, "ERR_REQ_NOT_OPEN", "Requisition must be approved (OPEN) before screening")
-        cur.execute("SELECT application_id FROM applications WHERE requisition_id=%s AND doc_id IS NOT NULL", (req_id,))
-        ids = [x["application_id"] for x in cur.fetchall()]
+        cur.execute("SELECT a.application_id, d.sha256 FROM applications a JOIN documents d USING (doc_id) "
+                    "WHERE a.requisition_id=%s", (req_id,))
+        rows = cur.fetchall()
+        ids = [x["application_id"] for x in rows]
     if not ids:
         err(400, "ERR_NO_CVS", "No CVs uploaded yet")
+    est = _cost_guard(ctx, [x["sha256"] for x in rows], confirm_spend)
     telemetry.emit(ctx, "screening.batch_submitted", {"requisition_id": req_id, "cv_count": len(ids),
                                                       "source": "rerun"}, ui_trigger="AsyncBatchDrawer.rerun")
-    return _enqueue(ctx, req_id, ids, t0)
+    return {**_enqueue(ctx, req_id, ids, t0), "estimate": est}
 
 
 def _run_state(ctx, run_id):
@@ -472,6 +544,7 @@ async def run_stream(run_id: str, actor: str):
 @app.get(API + "/requisitions/{req_id}/runs")
 def list_runs(req_id: str, ctx: Ctx = Depends(get_ctx)):
     with tx(ctx) as cur:
+        _load_req(cur, req_id)
         cur.execute("SELECT * FROM screening_runs WHERE requisition_id=%s ORDER BY created_at DESC LIMIT 10", (req_id,))
         return jsonable(cur.fetchall())
 
@@ -485,7 +558,11 @@ def list_applications(req_id: str, offset: int = 0, limit: int = 50, ctx: Ctx = 
             "SELECT a.application_id, a.candidate_id, c.full_name, a.status, a.status_source, a.status_reason, "
             "a.status_by, a.status_at, e.score, e.band, e.ai_suggestion, e.legacy_score_4096, e.pages_total, "
             "e.pages_parsed, e.chars_parsed, e.partial_extraction, e.years_exp, e.extraction_cache_hit, "
-            "e.score_cache_hit, e.fallback, e.injection_flag, e.error, e.cost_usd, a.doc_id, "
+            "e.score_cache_hit, e.fallback, e.injection_flag, e.error, e.cost_usd, e.ocr_pages, a.doc_id, "
+            "c.source_type, c.bench_rolloff_date, c.global_lock_status, c.lock_review_at, "
+            "EXISTS (SELECT 1 FROM ats_pod_submittals s WHERE s.submittal_id=c.lock_submittal_id) AS locked_by_my_pod, "
+            "(SELECT s.submittal_status FROM ats_pod_submittals s WHERE s.requisition_id=a.requisition_id "
+            "AND s.candidate_id=a.candidate_id) AS submittal_status, "
             "count(*) OVER () AS total_rows "
             "FROM applications a JOIN candidates c USING (candidate_id) "
             "LEFT JOIN evaluations e ON e.eval_id = a.latest_eval_id WHERE a.requisition_id=%s "
@@ -621,6 +698,109 @@ def simulate_outage(body: OutageIn, ctx: Ctx = Depends(get_ctx)):
     return {"llm_outage_simulated": body.on}
 
 
+# ================================================================== multi-pod submittals & blind lock (Silico)
+STAGE_LOCK = {"INTERVIEW_FINAL": "SOFT_LOCKED", "OFFER_ACCEPTED": "HARD_LOCKED", "PLACED": "PLACED"}
+LOCK_MESSAGE = f"Unavailable - locked by another active delivery pod (ETA review: {LOCK_REVIEW_HOURS}h)"
+
+
+class StageIn(BaseModel):
+    stage: str          # SUBMITTED | INTERVIEW_FINAL | OFFER_ACCEPTED | PLACED | WITHDRAWN
+
+
+@app.post(API + "/applications/{app_id}/submittal")
+def set_submittal(app_id: str, body: StageIn, ctx: Ctx = Depends(get_ctx)):
+    """Move a pod's submittal. The lock lives on the shared candidate; RLS hides which pod holds it."""
+    if body.stage not in ("SUBMITTED", "INTERVIEW_FINAL", "OFFER_ACCEPTED", "PLACED", "WITHDRAWN"):
+        err(400, "ERR_BAD_STAGE", "Unknown submittal stage")
+    event = None
+    with tx(ctx) as cur:
+        cur.execute("SELECT a.candidate_id, a.requisition_id, r.client_pod_id FROM applications a "
+                    "JOIN requisitions r USING (requisition_id) WHERE a.application_id=%s", (app_id,))
+        a = cur.fetchone()
+        if not a:
+            err(404, "ERR_NOT_FOUND", "Application not found")
+        if not a["client_pod_id"]:
+            err(409, "ERR_NO_POD", "Pod submittals only apply to client-pod requisitions")
+        cur.execute("SELECT global_lock_status, lock_submittal_id FROM candidates WHERE candidate_id=%s FOR UPDATE",
+                    (a["candidate_id"],))                       # two pods racing are serialised here
+        c = cur.fetchone()
+        cur.execute("SELECT submittal_id FROM ats_pod_submittals WHERE requisition_id=%s AND candidate_id=%s",
+                    (a["requisition_id"], a["candidate_id"]))
+        mine = cur.fetchone()
+        holds = bool(mine) and mine["submittal_id"] == c["lock_submittal_id"]
+        blocked = c["global_lock_status"] != "AVAILABLE" and not holds and body.stage != "WITHDRAWN"
+        if not blocked:
+            cur.execute("INSERT INTO ats_pod_submittals (tenant_id, candidate_id, requisition_id, client_pod_id, "
+                        "submittal_status, created_by) VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (requisition_id, candidate_id) "
+                        "DO UPDATE SET submittal_status=EXCLUDED.submittal_status, updated_at=now(), withdrawn_reason=NULL "
+                        "RETURNING submittal_id", (ctx.tenant_id, a["candidate_id"], a["requisition_id"],
+                                                   a["client_pod_id"], body.stage, ctx.actor_id))
+            sid = cur.fetchone()["submittal_id"]
+            lock = STAGE_LOCK.get(body.stage, "AVAILABLE")
+            if lock != "AVAILABLE" or holds:
+                cur.execute("UPDATE candidates SET global_lock_status=%s, lock_submittal_id=%s, lock_review_at="
+                            "CASE WHEN %s THEN now() + make_interval(hours => %s) END WHERE candidate_id=%s",
+                            (lock, sid if lock != "AVAILABLE" else None, lock != "AVAILABLE", LOCK_REVIEW_HOURS,
+                             a["candidate_id"]))
+            audit.write(cur, ctx, "submittal", sid, body.stage, {"requisition_id": a["requisition_id"],
+                                                                 "application_id": app_id, "lock": lock})
+            if body.stage == "PLACED":
+                cur.execute("INSERT INTO outbox_events (tenant_id, event_type, idempotency_key, payload) VALUES "
+                            "(%s,'candidate.placed',%s,%s) ON CONFLICT (tenant_id, idempotency_key) DO NOTHING "
+                            "RETURNING event_id", (ctx.tenant_id, f"placed:{sid}",
+                                                   json.dumps({"candidate_id": a["candidate_id"], "submittal_id": sid})))
+                row = cur.fetchone()
+                event = row and row["event_id"]
+    if blocked:
+        telemetry.emit(ctx, "pod.collision_blocked", {"lock": c["global_lock_status"], "attempted_stage": body.stage,
+                                                      "rival_pod_disclosed": False})
+        err(409, "ERR_CANDIDATE_LOCKED", LOCK_MESSAGE)
+    withdrawn = 0
+    if body.stage == "PLACED":
+        # System scope (no pod): close competing pitches in other pods without telling them who won.
+        with tx(Ctx(ctx.tenant_id, ctx.tenant_mode, "system:pod-lock", "system")) as cur:
+            cur.execute("UPDATE ats_pod_submittals SET submittal_status='WITHDRAWN', updated_at=now(), "
+                        "withdrawn_reason='Candidate placed elsewhere' WHERE candidate_id=%s AND submittal_id<>%s "
+                        "AND submittal_status<>'WITHDRAWN'", (a["candidate_id"], sid))
+            withdrawn = cur.rowcount
+    telemetry.emit(ctx, "pod.submittal_changed", {"stage": body.stage, "lock": lock, "competing_closed": withdrawn})
+    out = {"submittal_id": sid, "stage": body.stage, "lock": lock, "competing_closed": withdrawn}
+    if event:
+        out["erp"] = _dispatch_outbox(ctx)
+    return out
+
+
+def _dispatch_outbox(ctx: Ctx, now: Optional[datetime] = None) -> List[dict]:
+    """Deliver pending events. Held events stay in the outbox, so the ERP night lock never loses a placement."""
+    erp, out = MockBenchErpAdapter(llm.r()), []
+    with tx(ctx) as cur:
+        cur.execute("SELECT * FROM outbox_events WHERE status<>'DELIVERED' ORDER BY created_at FOR UPDATE SKIP LOCKED")
+        for e in cur.fetchall():
+            t0 = time.perf_counter()
+            res = erp.deliver(e, now)
+            ms = int((time.perf_counter() - t0) * 1000)
+            cur.execute("UPDATE outbox_events SET status=%s, last_result=%s, attempts=attempts+1, latency_ms=%s "
+                        "WHERE event_id=%s", (res["status"], res["result"], ms, e["event_id"]))
+            out.append({"event_id": e["event_id"], **res, "latency_ms": ms})
+    for o in out:
+        telemetry.emit(ctx, "outbox.delivered" if o["status"] == "DELIVERED" else "outbox.held",
+                       {"event_id": o["event_id"], "latency_ms": o["latency_ms"]})
+    return out
+
+
+class DispatchIn(BaseModel):
+    simulate_ict: Optional[str] = None      # "HH:MM", demo/test only
+
+
+@app.post(API + "/admin/outbox-dispatch")
+def outbox_dispatch(body: DispatchIn, ctx: Ctx = Depends(get_ctx)):
+    now = None
+    if body.simulate_ict:
+        h, m = map(int, body.simulate_ict.split(":"))
+        now = datetime.now(ICT).replace(hour=h, minute=m)
+    return _dispatch_outbox(ctx, now)
+
+
 # ================================================================== SI-F5 blind CV + client review
 @app.post(API + "/applications/{app_id}/blind-profile", status_code=201)
 def make_blind_profile(app_id: str, ctx: Ctx = Depends(get_ctx)):
@@ -689,6 +869,7 @@ def edit_blind_profile(pid: str, body: ProfileEdit, ctx: Ctx = Depends(get_ctx))
 @app.get(API + "/requisitions/{req_id}/blind-profiles")
 def list_blind_profiles(req_id: str, ctx: Ctx = Depends(get_ctx)):
     with tx(ctx) as cur:
+        _load_req(cur, req_id)
         cur.execute("SELECT bp.profile_id, bp.alias, bp.status, bp.residual_findings, bp.content, bp.application_id, "
                     "bp.created_at FROM blind_profiles bp JOIN applications a USING (application_id) "
                     "WHERE a.requisition_id=%s ORDER BY bp.created_at", (req_id,))
@@ -724,6 +905,7 @@ def client_review_link(req_id: str, body: ClientLinkIn, ctx: Ctx = Depends(get_c
 @app.get(API + "/requisitions/{req_id}/guest-links")
 def list_guest_links(req_id: str, ctx: Ctx = Depends(get_ctx)):
     with tx(ctx) as cur:
+        _load_req(cur, req_id)
         cur.execute("SELECT g.link_id, g.purpose, g.reviewer_label, g.expires_at, g.revoked_at, g.view_count, g.scope, "
                     "coalesce((SELECT json_agg(json_build_object('profile_id', r.profile_id, 'decision', r.decision, "
                     "'comment', r.comment, 'at', r.created_at)) FROM guest_reviews r WHERE r.link_id=g.link_id), '[]') "
@@ -773,9 +955,10 @@ def guest_view(token: str):
     with tx(ctx) as cur:
         cur.execute("UPDATE guest_links SET view_count=view_count+1 WHERE link_id=%s", (g["link_id"],))
         audit.write(cur, ctx, "guest_link", g["link_id"], "VIEWED", {"requisition_id": scope.get("requisition_id")})
+        brand = _settings(cur, ctx.tenant_id).get("guest_brand") or {"name": "Pragmati"}
         if g["purpose"] == "approval":
             cur.execute("SELECT t.task_id, t.node_key, t.approver_role, t.status, t.due_at, r.requisition_code, "
-                        "r.job_title, r.jd_text, r.budget_check, r.hcm_position_ref FROM approval_tasks t "
+                        "r.job_title, r.jd_text, r.budget_check, r.hcm_position_ref, r.offer_salary_vnd, r.frozen_reason FROM approval_tasks t "
                         "JOIN requisitions r USING (requisition_id) WHERE t.task_id=%s", (scope["task_id"],))
             payload = {"task": cur.fetchone()}
         else:
@@ -790,8 +973,11 @@ def guest_view(token: str):
     telemetry.emit(None, "guest.link_opened", {"purpose": g["purpose"], "link_id": g["link_id"], "http_status": 200,
                                                "hcm_seat_required": False}, tenant_override=tc)
     return jsonable({"purpose": g["purpose"], "reviewer_label": g["reviewer_label"], "expires_at": g["expires_at"],
-                     "notice": "Read-only review. Candidate legal name, contacts and compensation masked "
-                               "(Decree 13 / GDPR).", **payload})
+                     "brand": brand,
+                     "notice": ("Read-only scoped review. No candidate data on this page. No account needed."
+                                if g["purpose"] == "approval" else
+                                "Read-only scoped review. Legal name, contacts, employers and compensation masked. "
+                                "No account needed."), **payload})
 
 
 class GuestDecision(BaseModel):
@@ -881,6 +1067,12 @@ def metrics(ctx: Ctx = Depends(get_ctx)):
                           "AND (properties->>'http_status')='504'",
         "cost_per_eval_usd": "SELECT round(avg((properties->>'cost_per_eval_usd')::numeric),4) v FROM telemetry_events "
                              "WHERE tenant_context->>'tenant_id'=%s AND event_name='screening.batch_completed'",
+        "blended_cost_per_run_usd": "SELECT round(avg((properties->>'token_cost_usd')::numeric),4) v FROM telemetry_events "
+                                    "WHERE tenant_context->>'tenant_id'=%s AND event_name='screening.batch_completed'",
+        "collisions_blocked": "SELECT count(*) v FROM telemetry_events WHERE tenant_context->>'tenant_id'=%s "
+                              "AND event_name='pod.collision_blocked'",
+        "post_approval_freezes": "SELECT count(*) v FROM telemetry_events WHERE tenant_context->>'tenant_id'=%s "
+                                 "AND event_name='req.frozen'",
         "extraction_cache_hit_ratio": "SELECT round(avg(((properties->>'extraction_cache_hit')::boolean)::int),3) v "
                                       "FROM telemetry_events WHERE tenant_context->>'tenant_id'=%s "
                                       "AND event_name='screening.cv_evaluated'",

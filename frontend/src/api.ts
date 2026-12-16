@@ -11,7 +11,7 @@ export function setActor(a: string) {
 export function getActor() { return actor; }
 
 export class ApiError extends Error {
-  constructor(public status: number, public code: string, message: string) { super(message); }
+  constructor(public status: number, public code: string, message: string, public data: any = null) { super(message); }
 }
 
 async function req<T>(method: string, path: string, body?: unknown, headers: Record<string, string> = {},
@@ -24,7 +24,7 @@ async function req<T>(method: string, path: string, body?: unknown, headers: Rec
   const r = await fetch("/api/v2" + path, { method, headers: h, body: payload });
   const text = await r.text();
   const data = text ? JSON.parse(text) : null;
-  if (!r.ok) throw new ApiError(r.status, data?.error_code || "ERR", data?.message || r.statusText);
+  if (!r.ok) throw new ApiError(r.status, data?.error_code || "ERR", data?.message || r.statusText, data);
   return data as T;
 }
 
@@ -48,6 +48,6 @@ export function sse(path: string, onMsg: (d: any) => void): () => void {
 
 export type Session = {
   tenant_id: string; tenant_mode: "hcm_coupled" | "standalone"; actor_id: string; actor_role: string;
-  client_pod_id: string | null; exec_comp_authorized: boolean; tenant_name: string; display_name: string;
+  client_pod_id: string | null; exec_comp_authorized: boolean; tenant_name: string; settings: { cost_guard?: string }; display_name: string;
   has_paid_seat: boolean; llm_outage_simulated: boolean; circuit_open: boolean;
 };

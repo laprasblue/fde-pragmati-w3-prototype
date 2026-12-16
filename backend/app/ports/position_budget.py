@@ -6,6 +6,8 @@
 """
 from typing import Dict, Optional
 
+from ..config import OFFER_OVER_BUDGET_LIMIT
+
 
 class BudgetError(Exception):
     def __init__(self, code: str, message: str):
@@ -30,6 +32,21 @@ class PeopleCoreAdapter:
                 "budget_ledger_id": pos["budget_ledger_id"], "confidentiality_tier": pos["confidentiality_tier"],
                 "ok": True}
 
+    def check_offer(self, cur, position_ref: Optional[str], salary: Optional[int]) -> Dict:
+        """Budget-band guardrail: an offer more than 15% above the position budget is blocked."""
+        if not salary or not position_ref:
+            return {}
+        cur.execute("SELECT budget_max_vnd FROM hcm_positions WHERE position_id=%s", (position_ref,))
+        row = cur.fetchone()
+        cap = row and row["budget_max_vnd"]
+        if not cap:
+            return {}
+        over = salary / cap - 1
+        if over > OFFER_OVER_BUDGET_LIMIT:
+            raise BudgetError("ERR_OFFER_OVER_BUDGET", f"Offer is {over:.0%} above the position budget "
+                                                       f"(limit {OFFER_OVER_BUDGET_LIMIT:.0%})")
+        return {"budget_max_vnd": cap, "over_budget_pct": round(over * 100, 1)}
+
 
 class StandaloneAdapter:
     name = "StandaloneAdapter"
@@ -40,6 +57,9 @@ class StandaloneAdapter:
         return {"adapter": self.name, "position_ref": None, "org_unit_ref": None,
                 "budget_source": "client Bench ERP (external, not checked in pilot)",
                 "confidentiality_tier": "standard", "ok": True}
+
+    def check_offer(self, cur, position_ref, salary) -> Dict:
+        return {}                          # budget is owned by the client's ERP
 
 
 def for_mode(tenant_mode: str):

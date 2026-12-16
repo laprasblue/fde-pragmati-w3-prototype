@@ -85,7 +85,8 @@ def test_client_link_scoped_review_revoke_and_expiry(client):
 
 
 def test_other_pod_cannot_see_requisition(client):
-    assert client.get("/api/v2/requisitions/REQ-SI-311/blind-profiles", headers=as_("u_quan")).status_code == 200
+    assert client.get("/api/v2/requisitions/REQ-SI-311/blind-profiles", headers=as_("u_quan")).status_code == 404
+    assert client.get("/api/v2/requisitions/REQ-SI-311", headers=as_("u_quan")).status_code == 404
     reqs = [r["requisition_id"] for r in client.get("/api/v2/requisitions", headers=as_("u_quan")).json()]
     assert "REQ-SI-311" not in reqs
 

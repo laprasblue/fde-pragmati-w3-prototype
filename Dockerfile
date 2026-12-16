@@ -9,6 +9,8 @@ RUN npm run build
 # ---- backend (Python 3.11 FastAPI, per Doc 5.1 stack)
 FROM python:3.11-slim
 WORKDIR /app
+# OCR for scanned CVs (English + Vietnamese)
+RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-vie && rm -rf /var/lib/apt/lists/*
 COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/ ./

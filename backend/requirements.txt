@@ -9,3 +9,4 @@ python-multipart==0.0.32
 reportlab==5.0.1
 pytest==9.1.1
 httpx==0.29.0
+pillow==13.0.0

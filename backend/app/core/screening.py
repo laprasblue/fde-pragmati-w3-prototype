@@ -10,7 +10,10 @@ Pipeline per CV (runs in the worker, never in the HTTP request thread):
 """
 import hashlib
 import io
+import os
 import re
+import shutil
+import subprocess
 import unicodedata
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Tuple
@@ -21,7 +24,7 @@ LEGACY_MAX_CHARS = 4096
 
 INJECTION = re.compile(
     r"(?i)(ignore (all |any )?(previous|prior|above) instructions|system prompt|you are now|"
-    r"score (this|me) (as )?1(\.0)?|bỏ qua (mọi|các) hướng dẫn)")
+    r"score (this|me) (as )?1(\.0)?|rank (this |me |the )?(candidate )?(at |as )?(9\d|100) ?%|bỏ qua (mọi|các) hướng dẫn)")
 
 # Skill synonyms (EN + VN). Matching is case-insensitive, NFC-normalised.
 SYNONYMS: Dict[str, List[str]] = {
@@ -72,21 +75,53 @@ class Extraction:
     page_texts: List[str]
     partial: bool
     chars: int
+    ocr_idx: Tuple[int, ...] = ()           # pages that had no text layer and were recovered by OCR
+
+    @property
+    def ocr_pages(self) -> int:
+        return len(self.ocr_idx)
+
+
+def _looks_like_text(t: str) -> bool:
+    return len(re.findall(r"[^\W\d_]{3,}", t)) >= 8
+
+
+def ocr_page(page) -> str:
+    """OCR fallback for a page with no text layer (provincial scans). Empty string when OCR is unavailable."""
+    if not shutil.which("tesseract"):
+        return ""
+    out = []
+    for img in page.images:
+        for lang in (["-l", "vie+eng"], []):           # fall back to the default language pack
+            p = subprocess.run(["tesseract", "stdin", "stdout", *lang, "--psm", "4"], input=img.data,
+                               capture_output=True, timeout=60, env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+            if p.returncode == 0:
+                out.append(p.stdout.decode("utf-8", "ignore"))
+                break
+    text = nfc("\n".join(out))
+    return text if _looks_like_text(text) else ""
 
 
 def extract_pages(pdf_bytes: bytes) -> Extraction:
     reader = PdfReader(io.BytesIO(pdf_bytes))
-    texts, parsed = [], 0
+    texts, parsed, ocr = [], 0, []
     for p in reader.pages:
         try:
             t = nfc(p.extract_text() or "")
         except Exception:
             t = ""
+        if len(t.strip()) < 20:
+            try:
+                t = ocr_page(p)
+            except Exception:
+                t = ""
+            if t:
+                ocr.append(len(texts))
         if len(t.strip()) >= 20:
             parsed += 1
         texts.append(t)
     total = len(reader.pages)
-    return Extraction(total, parsed, texts, parsed < total, sum(len(t) for t in texts))
+    return Extraction(total, parsed, texts, parsed < total, sum(len(t) for t in texts), tuple(ocr))
 
 
 def sanitize(page_texts: List[str]) -> Tuple[List[str], bool]:
@@ -177,9 +212,9 @@ def band(score: Optional[float], parse_error: bool = False) -> str:
     return "D"
 
 
-def ai_suggestion(b: str, partial: bool) -> str:
-    """AEDT guardrail: the AI never suggests REJECT. Partial extraction always needs a human."""
-    if b == "D" or partial:
+def ai_suggestion(b: str, partial: bool, ocr: bool = False) -> str:
+    """AEDT guardrail: the AI never suggests REJECT. Partial or OCR-read CVs always need a human."""
+    if b == "D" or partial or ocr:
         return "MANUAL_REVIEW"
     return "PASS" if b == "A" else "HOLD"
 

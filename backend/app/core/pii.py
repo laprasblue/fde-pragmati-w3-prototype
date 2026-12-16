@@ -18,12 +18,18 @@ PHONE_SPACED = re.compile(r"(?<!\d)(?:\d[\s.\-/]?){10,11}(?!\d)")
 CCCD = re.compile(r"(?<!\d)\d{12}(?!\d)")                      # 12-digit citizen ID
 CMND = re.compile(r"(?i)(?:CMND|CCCD|citizen id|passport)[:\s#]*[A-Z]?\d{8,12}")
 URL_PROFILE = re.compile(r"(?i)(?:https?://)?(?:www\.)?(?:github\.com|gitlab\.com|linkedin\.com/in|facebook\.com)/[\w\-./]+")
+# Personal sites and portfolios: any explicit URL, or a bare domain on a TLD people use for personal pages.
+# Tech names that look like domains (Socket.io, crates.io) are not PII.
+URL_ANY = re.compile(r"(?i)(?:https?://|www\.)[^\s|,;)\]]+")
+URL_BARE = re.compile(r"(?i)(?<![\w@.])(?!(?:socket|crates|draw|next|node|vue|nuxt|d3)\.)(?:[a-z0-9\-]+\.)+"
+                      r"(?:io|dev|me|page|site|app|tech|blog|xyz|info|com|org|vn)(?:/[\w\-./#?=&%]*)?(?![\w])")
 DOB = re.compile(r"(?i)(?:date of birth|dob|ngày sinh)\s*[:\-]?\s*\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4}")
 ADDRESS = re.compile(r"(?i)(?:address|địa chỉ)\s*[:\-]\s*[^\n]{6,80}")
 SALARY = re.compile(r"(?i)(?:current|expected)?\s*(?:salary|lương)\s*[:\-]?\s*[\d.,]+\s*(?:VND|USD|\$|tr|triệu|m)?")
 
 DETECTORS = [
     ("CCCD", CMND), ("CCCD", CCCD), ("EMAIL", EMAIL), ("PHONE", PHONE), ("PROFILE_URL", URL_PROFILE),
+    ("PERSONAL_URL", URL_ANY), ("PERSONAL_URL", URL_BARE),
     ("DOB", DOB), ("ADDRESS", ADDRESS), ("SALARY", SALARY),
 ]
 

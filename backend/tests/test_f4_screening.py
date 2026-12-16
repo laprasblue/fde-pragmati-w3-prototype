@@ -86,8 +86,8 @@ def test_skill_change_reuses_extraction(client):
     rid = client.post("/api/v2/requisitions/REQ-SI-311/screening-runs", headers=as_(LINH)).json()["run_id"]
     drain()
     run = client.get(f"/api/v2/screening-runs/{rid}", headers=as_(LINH)).json()
-    assert run["extraction_cache_hits"] == 44          # $0 extraction, only top-K rerank billed
-    assert float(run["cost_usd"]) <= 20 * 0.04 + 1e-9
+    assert run["extraction_cache_hits"] == 44
+    assert float(run["cost_usd"]) == 0.0               # re-sorted on cached skill profiles, no model call
 
 
 def test_cost_per_eval_under_budget(client):
@@ -157,7 +157,8 @@ def test_cross_tenant_isolation(client):
 def test_circuit_breaker_falls_back_without_errors(client):
     llm.r().flushdb()  # cold cache so the model is actually called
     client.post("/api/v2/admin/simulate-llm-outage", headers=as_(KHANH), json={"on": True})
-    rid = client.post("/api/v2/requisitions/REQ-CB-089/screening-runs", headers=as_(KHANH)).json()["run_id"]
+    rid = client.post("/api/v2/requisitions/REQ-CB-089/screening-runs?confirm_spend=true",
+                      headers=as_(KHANH)).json()["run_id"]
     drain()
     run = client.get(f"/api/v2/screening-runs/{rid}", headers=as_(KHANH)).json()
     assert run["status"] == "DONE" and run["fallback_used"] is True

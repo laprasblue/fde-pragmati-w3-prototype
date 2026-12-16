@@ -1,18 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, getActor, Session, sse } from "./api";
 import type { Req } from "./App";
+import { Band, BAND_LABEL, Ingest, Time } from "./fmt";
 
 type Row = { application_id: string; candidate_id: string; full_name: string; status: string; status_source: string | null;
   score: number | null; band: string | null; ai_suggestion: string | null; legacy_score_4096: number | null;
   pages_total: number | null; pages_parsed: number | null; chars_parsed: number | null; partial_extraction: boolean | null;
-  years_exp: number | null; extraction_cache_hit: boolean | null; score_cache_hit: boolean | null; fallback: boolean | null;
-  injection_flag: boolean | null; error: string | null; cost_usd: number | null; doc_id: string; total_rows: number };
+  ocr_pages: number | null; injection_flag: boolean | null; fallback: boolean | null; error: string | null; total_rows: number;
+  source_type: string; bench_rolloff_date: string | null; global_lock_status: string; locked_by_my_pod: boolean; submittal_status: string | null };
 type Run = { run_id: string; total: number; done: number; failed: number; status: string; cost_usd: string | number;
   extraction_cache_hits: number; score_cache_hits: number; fallback_used: boolean; ack_ms: number | null; created_at: string };
+type Estimate = { total: number; cached: number; fresh: number; estimated_cost_usd: number; threshold_usd: number };
 
-const BAND_LABEL: Record<string, string> = { A: "Strong criteria match", B: "Partial match — verify gaps",
-  C: "Low alignment — hold", D: "Manual review required" };
 const REJECT_CODES = ["SKILL_GAP", "EXPERIENCE_GAP", "LOCATION", "SALARY_MISMATCH", "DUPLICATE", "WITHDRAWN", "OTHER"];
+const STAGES: [string, string][] = [["SUBMITTED", "Submitted"], ["INTERVIEW_FINAL", "Final interview"],
+  ["OFFER_ACCEPTED", "Offer accepted"], ["PLACED", "Placed"], ["WITHDRAWN", "Withdrawn"]];
 
 export default function ScreeningTab({ req, session, onChange }: { req: Req; session: Session; onChange: () => void }) {
   const [rows, setRows] = useState<Row[]>([]);
@@ -20,22 +22,23 @@ export default function ScreeningTab({ req, session, onChange }: { req: Req; ses
   const [runs, setRuns] = useState<Run[]>([]);
   const [live, setLive] = useState<Run | null>(null);
   const [sel, setSel] = useState<string | null>(null);
-  const [bandFilter, setBandFilter] = useState<string[]>(["A", "B", "C", "D"]);
-  const [statusFilter, setStatusFilter] = useState("ALL");
+  const [bands, setBands] = useState<string[]>(["A", "B", "C", "D"]);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [detailReq, setDetailReq] = useState<any>(null);
+  const [jd, setJd] = useState<any>(null);
   const [editJd, setEditJd] = useState(false);
+  const [guard, setGuard] = useState<{ est: Estimate; go: () => void } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const stop = useRef<() => void>();
+  const pods = !!req.client_pod_id;
 
   const load = () => {
     api.get<Row[]>(`/requisitions/${req.requisition_id}/applications?offset=${offset}&limit=50`).then(setRows).catch(() => setRows([]));
-    api.get<Run[]>(`/requisitions/${req.requisition_id}/runs`).then(setRuns);
-    api.get<any>(`/requisitions/${req.requisition_id}`).then((d) => setDetailReq(d.requisition)).catch(() => undefined);
+    api.get<Run[]>(`/requisitions/${req.requisition_id}/runs`).then(setRuns).catch(() => setRuns([]));
+    api.get<any>(`/requisitions/${req.requisition_id}`).then((d) => setJd(d.requisition)).catch(() => undefined);
   };
   useEffect(() => { setSel(null); setLive(null); setMsg(null); setErr(null); load(); return () => stop.current?.(); },
-    [req.requisition_id, offset]); // eslint-disable-line
+    [req.requisition_id, req.status, offset]); // eslint-disable-line
 
   function follow(runId: string) {
     stop.current?.();
@@ -45,233 +48,200 @@ export default function ScreeningTab({ req, session, onChange }: { req: Req; ses
       if (s.status === "DONE") { load(); onChange(); }
     });
   }
-  async function upload(files: FileList | null) {
+  // One path for upload and re-run. The server decides whether this tenant must confirm the spend.
+  async function start(call: (q: string) => Promise<any>, confirmed = false) {
+    setErr(null); setGuard(null);
+    try {
+      const r = await call(confirmed ? "?confirm_spend=true" : "");
+      setMsg(`${r.queued} CVs queued. Results stream in; you can leave this page.` + (r.duplicates_merged ? ` ${r.duplicates_merged} duplicate merged.` : ""));
+      follow(r.run_id);
+    } catch (e) {
+      const x = e as ApiError;
+      if (x.code === "ERR_COST_CONFIRM") setGuard({ est: x.data.estimate, go: () => start(call, true) });
+      else setErr(x.message);
+    }
+  }
+  function upload(files: FileList | null) {
     if (!files?.length) return;
-    setErr(null);
-    const fd = new FormData();
-    Array.from(files).forEach((f) => fd.append("files", f));
-    try {
-      const r = await api.upload<any>(`/requisitions/${req.requisition_id}/cvs`, fd);
-      setMsg(`${r.message} HTTP 202 in ${r.ack_ms} ms.` + (r.duplicates_merged ? ` ${r.duplicates_merged} duplicate CV merged.` : ""));
-      follow(r.run_id);
-    } catch (e) { setErr((e as ApiError).message); }
+    const list = Array.from(files);
+    start((q) => { const fd = new FormData(); list.forEach((f) => fd.append("files", f)); return api.upload(`/requisitions/${req.requisition_id}/cvs${q}`, fd); });
+    if (fileRef.current) fileRef.current.value = "";
   }
-  async function rerun() {
-    setErr(null);
-    try {
-      const r = await api.post<any>(`/requisitions/${req.requisition_id}/screening-runs`);
-      setMsg(`${r.message} HTTP 202 in ${r.ack_ms} ms.`);
-      follow(r.run_id);
-    } catch (e) { setErr((e as ApiError).message); }
-  }
+  const rerun = () => start((q) => api.post(`/requisitions/${req.requisition_id}/screening-runs${q}`));
   async function acceptA() {
     const r = await api.post<{ accepted: number }>(`/requisitions/${req.requisition_id}/accept-band-a`);
-    setMsg(`${r.accepted} Band A candidates moved to PASS (recruiter-confirmed, audited).`); load();
+    setMsg(`${r.accepted} candidates moved to Pass, confirmed by you and logged.`); load();
   }
   async function outage(on: boolean) {
     await api.post("/admin/simulate-llm-outage", { on }); onChange();
-    setMsg(on ? "LLM provider outage simulated. Next fresh CVs use the deterministic fallback after the breaker opens." : "Provider restored, breaker reset.");
+    setMsg(on ? "AI provider outage simulated for this client only." : "AI provider restored.");
   }
-
-  const filtered = useMemo(() => rows.filter((r) => (!r.band || bandFilter.includes(r.band)) &&
-    (statusFilter === "ALL" || r.status === statusFilter)), [rows, bandFilter, statusFilter]);
-  function toggleBand(b: string) {
-    const nb = bandFilter.includes(b) ? bandFilter.filter((x) => x !== b) : [...bandFilter, b];
-    setBandFilter(nb);
-    api.ui("ui.filter_changed", "ScreeningTable.bandFilter", { bands: nb.join(""), ai_calls: 0 });
+  async function stage(r: Row, s: string) {
+    setErr(null);
+    try {
+      const x = await api.post<any>(`/applications/${r.application_id}/submittal`, { stage: s });
+      setMsg(x.erp?.length ? `${r.full_name} placed. ${x.competing_closed} competing pitch closed. Bench ERP: ${x.erp[0].result} in ${x.erp[0].latency_ms || "under 1"} ms.`
+        : `${r.full_name}: ${STAGES.find((y) => y[0] === s)![1].toLowerCase()}.`);
+    } catch (e) { setErr(`${r.full_name}: ${(e as ApiError).message}`); }
+    load();
   }
-
+  function toggle(b: string) {
+    const nb = bands.includes(b) ? bands.filter((x) => x !== b) : [...bands, b];
+    setBands(nb); api.ui("ui.filter_changed", "ScreeningTable.bandFilter", { bands: nb.join(""), ai_calls: 0 });
+  }
+  const shown = useMemo(() => rows.filter((r) => !r.band || bands.includes(r.band)), [rows, bands]);
   const last = live || runs[0];
   const total = rows[0]?.total_rows ?? 0;
   const counts = rows.reduce<Record<string, number>>((m, r) => { if (r.band) m[r.band] = (m[r.band] || 0) + 1; return m; }, {});
 
-  if (req.status !== "OPEN") return <div className="note">This requisition is {req.status}. Screening opens after the approval quorum.</div>;
-
+  if (req.status !== "OPEN") return <div className="note">Screening opens once both approvers have signed.</div>;
   return (
     <>
       <div className="card">
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <h3>ATS-AsyncBatchDrawer</h3>
+        <div className="row between">
+          <h3>Screening batch</h3>
           <div className="row">
             <input ref={fileRef} type="file" accept="application/pdf" multiple hidden onChange={(e) => upload(e.target.files)} />
-            <button onClick={() => fileRef.current?.click()}>Upload CVs (PDF, up to 150)</button>
-            <button className="primary" onClick={rerun}>Run screening on all CVs</button>
-            <button onClick={acceptA}>Confirm Band A → PASS</button>
+            <button onClick={() => fileRef.current?.click()}>Upload CVs</button>
+            <button onClick={acceptA} disabled={!counts.A}>Confirm Band A as Pass</button>
+            <button className="primary" onClick={rerun}>Run screening</button>
           </div>
         </div>
-        {detailReq && (
-          <div className="small muted" style={{ marginTop: 6 }}>
-            JD: <b>{detailReq.job_title}</b> · skills {detailReq.required_skills.join(", ")} · min {detailReq.min_years} yrs
-            {" "}<a href="#" onClick={(e) => { e.preventDefault(); setEditJd(!editJd); }}>edit</a>
-          </div>
-        )}
-        {editJd && detailReq && <JdEditor req={detailReq} onSaved={() => { setEditJd(false); load(); setMsg("JD saved. Re-run: unchanged CVs reuse cached extraction ($0)."); }} />}
-        {last && (
-          <div style={{ marginTop: 10 }}>
-            <div className="row small">
-              <span>{last.run_id}</span>
-              <span className={"pill " + (last.status === "DONE" ? "ok" : "warn")}>{last.status}</span>
-              <span>{last.done + last.failed}/{last.total} CVs</span>
-              {last.failed > 0 && <span className="pill bad">{last.failed} unreadable</span>}
-              <span className="pill">ACK {last.ack_ms ?? "–"} ms (HTTP 202)</span>
-              <span className="pill">extraction cache {last.extraction_cache_hits}/{last.total}</span>
-              <span className="pill">score cache {last.score_cache_hits}/{last.total}</span>
-              <span className={"pill " + (Number(last.cost_usd) / Math.max(last.total, 1) <= 0.08 ? "ok" : "bad")}
-                    title="FinOps-CostGuardPill">${Number(last.cost_usd).toFixed(3)} · ${(Number(last.cost_usd) / Math.max(last.total, 1)).toFixed(4)}/eval (budget $0.08)</span>
-              {last.fallback_used && <span className="pill bad">fallback used</span>}
-            </div>
-            <div className="bar" style={{ marginTop: 6 }}><div style={{ width: `${((last.done + last.failed) / Math.max(last.total, 1)) * 100}%` }} /></div>
-          </div>
-        )}
-        {msg && <div className="note small">{msg}</div>}
-        {err && <div className="err">{err}</div>}
-        <div className="row small" style={{ marginTop: 8 }}>
-          <span className="muted">Demo:</span>
-          {session.llm_outage_simulated
-            ? <button onClick={() => outage(false)}>Restore LLM provider</button>
-            : <button onClick={() => outage(true)}>Simulate LLM outage</button>}
-        </div>
+        {jd && <div className="small muted">Must have: {jd.required_skills.join(", ")}, {Number(jd.min_years)}+ years <button className="link small" onClick={() => setEditJd(!editJd)}>Edit</button></div>}
+        {editJd && jd && <JdEditor req={jd} onSaved={(frozen) => { setEditJd(false); load(); if (frozen) onChange(); else rerun(); }} />}
+        {last && (<>
+          <div className="bar"><div style={{ width: `${((last.done + last.failed) / Math.max(last.total, 1)) * 100}%` }} /></div>
+          <div className="num-strip">
+            <div><b>{last.done + last.failed} / {last.total}</b>CVs processed{last.failed > 0 && `, ${last.failed} unreadable`}</div>
+            <div><b>{last.extraction_cache_hits} / {last.total}</b>from cache</div>
+            <div><b>${Number(last.cost_usd).toFixed(2)}</b>AI cost, this run</div>
+            <div><b>${(Number(last.cost_usd) / Math.max(last.total, 1)).toFixed(4)}</b>per CV, limit $0.08</div>
+            <div><b>{last.ack_ms ?? "–"} ms</b>to accept the batch</div>
+          </div></>)}
+        {msg && <div className="note">{msg}</div>}
+        {err && <div className="err" role="alert">{err}</div>}
       </div>
 
       <div className="split">
-        <div className="card">
-          <div className="row" style={{ justifyContent: "space-between" }}>
-            <div className="row small">
+        <div className="card flush">
+          <div className="head row between">
+            <div className="row">
               {["A", "B", "C", "D"].map((b) => (
-                <label key={b} className="row" style={{ margin: 0, gap: 4 }}>
-                  <input type="checkbox" checked={bandFilter.includes(b)} onChange={() => toggleBand(b)} />
-                  <span className={"band " + b}>{b}</span><span className="muted">{counts[b] || 0}</span>
-                </label>))}
-              <select value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); api.ui("ui.filter_changed", "ScreeningTable.statusFilter", { status: e.target.value, ai_calls: 0 }); }}>
-                {["ALL", "NEW", "PASS", "HOLD", "REJECT"].map((s) => <option key={s}>{s}</option>)}
-              </select>
-              <span className="muted">Filters run in the browser: 0 AI calls.</span>
+                <button key={b} className={"chip " + (bands.includes(b) ? "on" : "")} title={BAND_LABEL[b]} onClick={() => toggle(b)}>Band {b} ({counts[b] || 0})</button>))}
+              <span className="badge ok">Cached filter · $0.00</span>
             </div>
-            <div className="row small">
-              <button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 50))}>‹</button>
-              <span>{total ? `${offset + 1}–${Math.min(offset + 50, total)} of ${total}` : "0"}</span>
-              <button disabled={offset + 50 >= total} onClick={() => setOffset(offset + 50)}>›</button>
-            </div>
+            {total > 50 && <div className="row small"><button className="sm" disabled={!offset} onClick={() => setOffset(Math.max(0, offset - 50))}>Previous</button>
+              {offset + 1}–{Math.min(offset + 50, total)} of {total}<button className="sm" disabled={offset + 50 >= total} onClick={() => setOffset(offset + 50)}>Next</button></div>}
           </div>
-          <table style={{ marginTop: 8 }}>
-            <thead><tr><th>Candidate</th><th>Band</th><th>Score</th><th title="Old pipeline: first 4,096 chars only">Legacy 4096</th>
-              <th>Parsed</th><th>AI suggests</th><th>Status</th><th></th></tr></thead>
-            <tbody>
-              {filtered.map((r) => (
-                <tr key={r.application_id} className={"clickable " + (sel === r.application_id ? "sel" : "")} onClick={() => setSel(r.application_id)}>
-                  <td>{r.full_name}</td>
-                  <td>{r.band ? <span className={"band " + r.band}>{r.band}</span> : <span className="muted small">queued</span>}</td>
-                  <td>{r.score != null ? Number(r.score).toFixed(2) : "–"}</td>
-                  <td className="muted">{r.legacy_score_4096 != null ? Number(r.legacy_score_4096).toFixed(2) : "–"}</td>
-                  <td className="small">{r.error ? <span className="pill bad">unreadable</span> : r.pages_total != null ? (
-                    <span className={"pill " + (r.partial_extraction ? "warn" : "ok")} title="CV-INGEST-BADGE">
-                      {r.pages_parsed}/{r.pages_total} pages</span>) : ""}</td>
-                  <td className="small">{r.ai_suggestion ?? ""}</td>
-                  <td><span className={"status " + r.status}>{r.status}</span>{r.status_source === "RECRUITER_OVERRIDE" && <span className="small muted"> (override)</span>}</td>
-                  <td className="small">{r.extraction_cache_hit && "⚡"}{r.fallback && " ⛑"}{r.injection_flag && " ⚠"}</td>
-                </tr>))}
-            </tbody>
-          </table>
-          <div className="small muted" style={{ marginTop: 6 }}>⚡ cached extraction ($0) · ⛑ deterministic fallback · ⚠ instruction text found in CV and ignored · max 50 rows per page (VDI budget)</div>
+          <div style={{ overflowX: "auto" }}><table>
+            <thead><tr><th>Candidate</th><th>AI band</th><th className="right" title="Score when only the first 4,096 characters were read">Old score</th><th>CV extraction</th><th>Decision</th>{pods && <th>Pod submittal</th>}</tr></thead>
+            <tbody>{shown.map((r) => {
+              const rival = r.global_lock_status !== "AVAILABLE" && !r.locked_by_my_pod;
+              return (
+              <tr key={r.application_id} className={"clickable " + (sel === r.application_id ? "sel" : "")} onClick={() => setSel(r.application_id)}>
+                <td className="nowrap"><b style={{ fontWeight: 500 }}>{r.full_name}</b>
+                  {r.source_type === "internal_bench" && <span className="badge info" style={{ marginLeft: 6 }} title={`Rolls off ${r.bench_rolloff_date}`}>Bench</span>}
+                  {r.injection_flag && <span className="badge warn" style={{ marginLeft: 6 }} title="Hidden instruction text found in this CV and removed before scoring">Hidden prompt</span>}</td>
+                <td><Band band={r.band} score={r.score} short /></td>
+                <td className="right muted">{r.legacy_score_4096 != null ? Number(r.legacy_score_4096).toFixed(2) : "–"}</td>
+                <td><Ingest r={{ ...r, chars_parsed: null }} /></td>
+                <td className="nowrap">{r.status === "NEW" ? <span className="muted">New</span> : r.status[0] + r.status.slice(1).toLowerCase()}</td>
+                {pods && <td onClick={(e) => e.stopPropagation()} className="nowrap">
+                  {rival && r.submittal_status !== "WITHDRAWN" && <span className="badge lock" title="Locked by another active delivery pod. Review in 48h.">Locked elsewhere</span>}
+                  {rival && r.submittal_status === "WITHDRAWN" && <span className="badge">Placed elsewhere</span>}
+                  {!rival && r.submittal_status !== "PLACED" && <select className="sm" aria-label={`Submittal stage for ${r.full_name}`} value={r.submittal_status || ""} onChange={(e) => stage(r, e.target.value)}>
+                    <option value="" disabled>Not submitted</option>{STAGES.map(([k, t]) => <option key={k} value={k}>{t}</option>)}</select>}
+                  {r.submittal_status === "PLACED" && <span className="badge ok">Placed</span>}</td>}
+              </tr>); })}</tbody>
+          </table></div>
         </div>
-        <div>{sel ? <EvidenceCard appId={sel} onChanged={load} /> : <div className="card muted">Select a candidate to see the evidence card.</div>}
+        <div>{sel ? <EvidenceCard appId={sel} onChanged={load} /> : <div className="card muted">Select a candidate to see the evidence behind the band.</div>}
           <PoolSearch session={session} />
+          <div className="card small row between"><span className="muted">Demo control</span>
+            {session.llm_outage_simulated ? <button className="sm" onClick={() => outage(false)}>Restore AI provider</button>
+              : <button className="sm" onClick={() => outage(true)}>Simulate AI outage</button>}</div>
         </div>
       </div>
+      {guard && (
+        <div className="modal-bg" role="dialog" aria-modal="true"><div className="modal cost">
+          <header><h3>Confirm batch spend</h3></header>
+          <div className="body">This batch is above the ${guard.est.threshold_usd.toFixed(2)} automatic limit.
+            <dl className="kv"><dt>Already read (cached)</dt><dd className="num">{guard.est.cached} CVs, $0.00</dd>
+              <dt>New to the AI</dt><dd className="num">{guard.est.fresh} CVs</dd>
+              <dt>Cost at most</dt><dd className="num"><b>${guard.est.estimated_cost_usd.toFixed(2)}</b></dd></dl></div>
+          <footer><button onClick={() => setGuard(null)}>Cancel</button><button className="primary" autoFocus onClick={guard.go}>Confirm ${guard.est.estimated_cost_usd.toFixed(2)}</button></footer>
+        </div></div>)}
     </>
   );
 }
 
-function JdEditor({ req, onSaved }: { req: any; onSaved: () => void }) {
-  const [title, setTitle] = useState(req.job_title);
+function JdEditor({ req, onSaved }: { req: any; onSaved: (frozen: boolean) => void }) {
   const [skills, setSkills] = useState(req.required_skills.join(", "));
   const [years, setYears] = useState(Number(req.min_years));
+  async function save() {
+    const r = await api.patch<any>(`/requisitions/${req.requisition_id}`, { required_skills: skills.split(",").map((s: string) => s.trim()).filter(Boolean), min_years: years });
+    onSaved(r.frozen);
+  }
   return (
     <div className="row" style={{ marginTop: 6 }}>
-      <input style={{ flex: 2 }} value={title} onChange={(e) => setTitle(e.target.value)} />
-      <input style={{ flex: 3 }} value={skills} onChange={(e) => setSkills(e.target.value)} />
-      <input type="number" style={{ width: 70 }} value={years} onChange={(e) => setYears(Number(e.target.value))} />
-      <button onClick={async () => { await api.patch(`/requisitions/${req.requisition_id}`, { job_title: title,
-        required_skills: skills.split(",").map((s: string) => s.trim()).filter(Boolean), min_years: years }); onSaved(); }}>Save JD</button>
-    </div>
-  );
+      <input aria-label="Required skills" style={{ flex: 1 }} value={skills} onChange={(e) => setSkills(e.target.value)} />
+      <input aria-label="Minimum years" type="number" style={{ width: 72 }} value={years} onChange={(e) => setYears(Number(e.target.value))} />
+      <button onClick={save}>Save and re-score</button>
+    </div>);
 }
 
 function EvidenceCard({ appId, onChanged }: { appId: string; onChanged: () => void }) {
   const [d, setD] = useState<any>(null);
-  const [modal, setModal] = useState<null | "PASS" | "HOLD" | "REJECT">(null);
+  const [to, setTo] = useState<null | "PASS" | "HOLD" | "REJECT">(null);
   const [reason, setReason] = useState("");
   const [code, setCode] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const load = () => api.get<any>(`/applications/${appId}`).then(setD);
-  useEffect(() => { load(); setModal(null); }, [appId]); // eslint-disable-line
+  useEffect(() => { load(); setTo(null); setErr(null); }, [appId]); // eslint-disable-line
   if (!d) return <div className="card">Loading…</div>;
   const a = d.application, e = d.evaluation;
-  const isOverride = (s: string) => (s === "PASS" && ["C", "D"].includes(e?.band)) || (s === "REJECT" && ["A", "B"].includes(e?.band));
-
-  async function save() {
+  const against = (s: string) => (s === "PASS" && ["C", "D"].includes(e?.band)) || (s === "REJECT" && ["A", "B"].includes(e?.band));
+  async function save(s: string) {
     setErr(null);
     try {
-      await api.post(`/applications/${appId}/status`, { status: modal, reason: reason || null, reason_code: code || null });
-      setModal(null); setReason(""); setCode(""); load(); onChanged();
+      await api.post(`/applications/${appId}/status`, { status: s, reason: reason || null, reason_code: code || null });
+      setTo(null); setReason(""); setCode(""); load(); onChanged();
     } catch (x) { setErr((x as ApiError).message); }
   }
+  const pick = (s: "PASS" | "HOLD" | "REJECT") => (s === "REJECT" || against(s) ? setTo(s) : save(s));
   return (
-    <div className="card">
-      <div className="row" style={{ justifyContent: "space-between" }}>
-        <h3 style={{ margin: 0 }}>AI-EvidenceCard</h3>
-        <a className="small" href={`/api/v2/documents/${a.doc_id}`} onClick={(ev) => { ev.preventDefault();
-          fetch(`/api/v2/documents/${a.doc_id}`, { headers: { "X-Actor-Id": getActor() } })
-            .then((r) => r.blob()).then((b) => window.open(URL.createObjectURL(b))); }}>Open original PDF</a>
-      </div>
-      <div style={{ margin: "6px 0" }}><b>{a.full_name}</b> · <span className={"status " + a.status}>{a.status}</span>
-        {a.status_source && <span className="small muted"> · {a.status_source}</span>}</div>
-      {e ? (<>
-        <div className="row">
-          <span className={"band " + e.band}>{e.band}</span><span className="small">{BAND_LABEL[e.band]}</span>
-          {e.score != null && <span className="small">Skill coverage {Number(e.score).toFixed(2)}</span>}
-          <span className="small muted">legacy 4096: {e.legacy_score_4096 != null ? Number(e.legacy_score_4096).toFixed(2) : "–"}</span>
-        </div>
-        <div className="row small" style={{ marginTop: 6 }}>
-          {e.pages_total != null && <span className={"pill " + (e.partial_extraction ? "warn" : "ok")}>Parsed {e.pages_parsed}/{e.pages_total} pages ({e.chars_parsed} chars)</span>}
-          <span className="pill ok">PII redacted pre-inference ({e.pii_redacted_count})</span>
-          <span className="pill">🔒 tenant + pod + tier verified</span>
-          {e.fallback && <span className="pill bad">DETERMINISTIC_FALLBACK_ACTIVE — PENDING_HITL_VERIFICATION</span>}
-          {e.injection_flag && <span className="pill warn">Untrusted instruction text in CV ignored</span>}
-        </div>
-        {e.partial_extraction && <div className="err small">Partial Extraction: some pages have no text layer (scan). Open the original PDF before deciding.</div>}
-        {e.error && <div className="err small">File could not be read ({e.error}). Manual review required.</div>}
-        <div style={{ marginTop: 8 }}>
+    <div className="ai-card">
+      <header className="row between"><b style={{ color: "var(--prg-ai-accent)" }}>AI evidence</b>{e && <Band band={e.band} score={e.score} />}</header>
+      <div className="body">
+        <div className="row between"><b style={{ fontSize: 14 }}>{a.full_name}</b>
+          <button className="link small" onClick={() => fetch(`/api/v2/documents/${a.doc_id}`, { headers: { "X-Actor-Id": getActor() } })
+            .then((r) => r.blob()).then((b) => window.open(URL.createObjectURL(b)))}>Open original PDF</button></div>
+        {e ? (<>
+          <div className="row" style={{ margin: "6px 0" }}><Ingest r={e} /><span className="badge ai">{e.pii_redacted_count} personal details removed before scoring</span></div>
+          {e.ocr_pages > 0 && <div className="missing" style={{ marginTop: 0 }}>Read by OCR from a scan. Check the original before deciding.</div>}
+          {e.partial_extraction && <div className="missing" style={{ marginTop: 0 }}>Some pages have no readable text. Check the original before deciding.</div>}
+          {e.fallback && <div className="missing" style={{ marginTop: 0 }}>Scored by keyword rules, not AI.</div>}
+          {e.injection_flag && <div className="missing" style={{ marginTop: 0 }}>Hidden instruction text was removed and had no effect on the score.</div>}
+          {e.error && <div className="err">This file could not be read. Review it by hand.</div>}
           {e.citations.map((c: any) => (
-            <div key={c.skill} className="cite"><b>{c.skill}</b> — page {c.page}, offset {c.offset}<br /><span className="muted">“…{c.snippet}…”</span></div>))}
-          {e.missing.map((m: string) => <div key={m} className="miss">Missing evidence: <b>{m}</b></div>)}
-          {e.years_exp != null && <div className="small muted">Experience detected: {Number(e.years_exp)} years</div>}
-        </div>
-        <div className="small muted" style={{ marginTop: 6 }}>AI suggests <b>{e.ai_suggestion}</b>. The recruiter makes the final call; the AI never rejects.</div>
-      </>) : <div className="muted small">Not screened yet.</div>}
-      <div className="row" style={{ marginTop: 10 }}>
-        {(["PASS", "HOLD", "REJECT"] as const).map((s) => (
-          <button key={s} className={s === "PASS" ? "primary" : s === "REJECT" ? "danger" : ""} onClick={() => { setModal(s); setErr(null); }}>{s}</button>))}
+            <div key={c.skill} className="claim"><b>{c.skill}</b><span className="span mono">p.{c.page} · char {c.offset}</span>
+              <div className="small muted">“…{c.snippet}…”</div></div>))}
+          {e.missing.length > 0 && <div className="missing"><b>Not found in the CV:</b> {e.missing.join(", ")}</div>}
+        </>) : <div className="muted">Not screened yet.</div>}
+        <div className="row" style={{ marginTop: 12 }}>
+          <button className="primary" onClick={() => pick("PASS")}>Pass</button><button onClick={() => pick("HOLD")}>Hold</button><button onClick={() => pick("REJECT")}>Reject</button>
+          <span className="small muted">The AI never rejects anyone.</span></div>
+        {to && (<div style={{ marginTop: 8 }}>
+          {to === "REJECT" && (<><label>Reason code</label><select value={code} onChange={(v) => setCode(v.target.value)}><option value="">Choose one</option>
+            {REJECT_CODES.map((c) => <option key={c} value={c}>{c.replace("_", " ").toLowerCase()}</option>)}</select></>)}
+          <label>{against(to) ? `This goes against Band ${e?.band}. Why? (${reason.trim().length}/20 characters)` : "Note (optional)"}</label>
+          <textarea value={reason} onChange={(v) => setReason(v.target.value)} />
+          <div className="row" style={{ marginTop: 8 }}><button className="primary" disabled={(against(to) && reason.trim().length < 20) || (to === "REJECT" && !code)} onClick={() => save(to)}>Save decision</button>
+            <button onClick={() => setTo(null)}>Cancel</button></div></div>)}
+        {err && <div className="err">{err}</div>}
+        {d.history.length > 0 && <div style={{ marginTop: 10 }}>{d.history.map((h: any) => <div key={h.seq} className="small muted"><Time v={h.created_at} /> · {h.action.replace("STATUS_", "").toLowerCase()} by {h.actor_id}
+          {h.payload.override ? `, against Band ${h.payload.ai_band}: “${h.payload.reason}”` : ""}</div>)}</div>}
       </div>
-      {d.history.length > 0 && (
-        <div style={{ marginTop: 10 }}><div className="small muted">History</div>
-          {d.history.map((h: any) => <div key={h.seq} className="small">{new Date(h.created_at).toLocaleString()} · {h.action} by {h.actor_id}
-            {h.payload.override ? ` · override of band ${h.payload.ai_band}: “${h.payload.reason}”` : ""}{h.payload.reason_code ? ` · ${h.payload.reason_code}` : ""}</div>)}
-        </div>)}
-      {modal && (
-        <div className="modal-bg" onClick={() => setModal(null)}>
-          <div className="modal" onClick={(ev) => ev.stopPropagation()}>
-            <h3>Set status: {modal}</h3>
-            {isOverride(modal) && <div className="note small">This goes against the AI band ({e?.band}). A reason of at least 20 characters is required and is logged with your name.</div>}
-            {modal === "REJECT" && (<><label>Reason code</label>
-              <select value={code} onChange={(ev) => setCode(ev.target.value)}><option value="">— choose —</option>
-                {REJECT_CODES.map((c) => <option key={c}>{c}</option>)}</select></>)}
-            <label>Reason {isOverride(modal) ? "(required)" : "(optional)"}</label>
-            <textarea value={reason} onChange={(ev) => setReason(ev.target.value)} />
-            {err && <div className="err">{err}</div>}
-            <div className="row" style={{ marginTop: 10 }}><button className="primary" onClick={save}>Save</button><button onClick={() => setModal(null)}>Cancel</button></div>
-          </div>
-        </div>)}
     </div>
   );
 }
@@ -279,21 +249,14 @@ function EvidenceCard({ appId, onChanged }: { appId: string; onChanged: () => vo
 function PoolSearch({ session }: { session: Session }) {
   const [q, setQ] = useState(session.tenant_mode === "standalone" ? "Go gRPC payments architect Kafka" : "Treasury ALM Basel III salary");
   const [res, setRes] = useState<any>(null);
+  useEffect(() => setRes(null), [session.actor_id]);
   return (
     <div className="card">
-      <h3>Talent pool search (pgvector + RLS)</h3>
-      <div className="row"><input style={{ flex: 1 }} value={q} onChange={(e) => setQ(e.target.value)} />
+      <h3>Talent pool search</h3>
+      <div className="row" style={{ marginTop: 8 }}><input aria-label="Search the pool" style={{ flex: 1, minWidth: 0 }} value={q} onChange={(e) => setQ(e.target.value)} />
         <button onClick={() => api.post("/pool/search", { query: q }).then(setRes)}>Search</button></div>
-      {res && (<>
-        <div className="small muted" style={{ marginTop: 6 }}>🔒 {res.security_context.enforced_by} · tenant {res.security_context.tenant_id}
-          {res.security_context.client_pod_id ? ` · pod ${res.security_context.client_pod_id}` : ""} · exec band {res.security_context.exec_comp_authorized ? "allowed" : "blocked"}</div>
+      {res && (<><div className="small muted" style={{ marginTop: 6 }}>{res.chunks.length} results this role may see. Filtered by the database, not by this page.</div>
         {res.chunks.map((c: any) => (
-          <div key={c.chunk_id} className="small" style={{ borderBottom: "1px solid var(--line)", padding: "4px 0" }}>
-            <span className="mono">{c.chunk_id}</span> · sim {Number(c.similarity).toFixed(2)}
-            {c.client_pod_id && <span className="pill" style={{ marginLeft: 4 }}>{c.client_pod_id}</span>}
-            {c.confidentiality_tier === "exec_band_L9" && <span className="pill bad" style={{ marginLeft: 4 }}>exec_band_L9</span>}
-            <div className="muted">{c.chunk_text}</div></div>))}
-      </>)}
-    </div>
-  );
+          <div key={c.chunk_id} className="claim small">{c.confidentiality_tier === "exec_band_L9" && <span className="badge lock">Exec only</span>} {c.chunk_text}</div>))}</>)}
+    </div>);
 }
