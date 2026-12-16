@@ -31,7 +31,8 @@ $$ SELECT coalesce(nullif(current_setting('app.exec_comp_authorized', true), '')
 CREATE TABLE tenants (
   tenant_id   text PRIMARY KEY,
   name        text NOT NULL,
-  tenant_mode text NOT NULL CHECK (tenant_mode IN ('hcm_coupled','standalone'))
+  tenant_mode text NOT NULL CHECK (tenant_mode IN ('hcm_coupled','standalone')),
+  settings    jsonb NOT NULL DEFAULT '{}'    -- config, not code: cost_guard, guest_brand
 );
 
 CREATE TABLE users (
@@ -59,7 +60,8 @@ CREATE TABLE hcm_positions (
   title       text NOT NULL,
   budget_ledger_id text NOT NULL,
   is_open     boolean NOT NULL DEFAULT true,
-  confidentiality_tier text NOT NULL DEFAULT 'standard'
+  confidentiality_tier text NOT NULL DEFAULT 'standard',
+  budget_max_vnd bigint                     -- monthly gross ceiling for the position
 );
 
 -- ---------------------------------------------------------------- approval policies (DAG)
@@ -85,7 +87,9 @@ CREATE TABLE requisitions (
   budget_check     jsonb,                -- adapter result
   confidentiality_tier text NOT NULL DEFAULT 'standard',
   approval_policy_id text REFERENCES approval_policies(policy_id),
-  status           text NOT NULL DEFAULT 'DRAFT',  -- DRAFT, PENDING_APPROVAL, OPEN, REJECTED
+  offer_salary_vnd bigint,               -- part of what the approvers sign off (hcm_coupled tenants)
+  status           text NOT NULL DEFAULT 'DRAFT',  -- DRAFT, PENDING_APPROVAL, FROZEN, OPEN, REJECTED
+  frozen_reason    text,                 -- set when an approved requisition was edited (v14.xlsm parity)
   created_by       text NOT NULL,
   created_at       timestamptz NOT NULL DEFAULT now(),
   UNIQUE (tenant_id, requisition_code)
@@ -116,7 +120,47 @@ CREATE TABLE candidates (
   full_name    text NOT NULL,
   email        text,
   phone        text,
+  source_type  text NOT NULL DEFAULT 'external_direct'
+               CHECK (source_type IN ('internal_bench','external_direct','external_agency')),
+  bench_rolloff_date date,
+  -- Multi-pod lock. Holds an opaque submittal id only: other pods learn THAT it is locked, never by whom.
+  global_lock_status text NOT NULL DEFAULT 'AVAILABLE'
+               CHECK (global_lock_status IN ('AVAILABLE','SOFT_LOCKED','HARD_LOCKED','PLACED')),
+  lock_submittal_id text,
+  lock_review_at    timestamptz,
   created_at   timestamptz NOT NULL DEFAULT now()
+);
+
+-- One shared candidate master, many pod submittals (clean data room v2.0, 5.1).
+CREATE TABLE ats_pod_submittals (
+  submittal_id   text PRIMARY KEY DEFAULT ('SUB-' || substr(gen_random_uuid()::text,1,8)),
+  tenant_id      text NOT NULL,
+  candidate_id   text NOT NULL REFERENCES candidates(candidate_id),
+  requisition_id text NOT NULL,
+  client_pod_id  text NOT NULL,
+  submittal_status text NOT NULL CHECK (submittal_status IN
+                 ('SUBMITTED','INTERVIEW_FINAL','OFFER_ACCEPTED','PLACED','WITHDRAWN')),
+  withdrawn_reason text,
+  created_by     text NOT NULL,
+  created_at     timestamptz NOT NULL DEFAULT now(),
+  updated_at     timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (requisition_id, candidate_id)
+);
+
+-- Transactional outbox for HireEventPort (Silico Bench ERP today, VN-PaySync later).
+CREATE TABLE outbox_events (
+  event_id        text PRIMARY KEY DEFAULT ('EVT-' || substr(gen_random_uuid()::text,1,8)),
+  tenant_id       text NOT NULL,
+  event_type      text NOT NULL,
+  schema_version  text NOT NULL DEFAULT '1.0',
+  idempotency_key text NOT NULL,
+  payload         jsonb NOT NULL,
+  status          text NOT NULL DEFAULT 'PENDING',  -- PENDING, HELD, DELIVERED
+  attempts        int NOT NULL DEFAULT 0,
+  last_result     text,
+  latency_ms      int,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id, idempotency_key)
 );
 
 CREATE TABLE documents (
@@ -180,6 +224,7 @@ CREATE TABLE evaluations (
   pages_parsed   int,
   chars_parsed   int,
   partial_extraction boolean NOT NULL DEFAULT false,
+  ocr_pages      int NOT NULL DEFAULT 0,        -- pages recovered by OCR (no text layer)
   years_exp      numeric,
   citations      jsonb NOT NULL DEFAULT '[]',   -- [{skill, page, offset, snippet}]
   missing        jsonb NOT NULL DEFAULT '[]',
@@ -280,7 +325,7 @@ DO $$
 DECLARE t text;
 BEGIN
   FOREACH t IN ARRAY ARRAY['users','approval_policies','approval_tasks','candidates','documents',
-    'applications','screening_runs','evaluations','guest_links','guest_reviews','blind_profiles','audit_log']
+    'screening_runs','evaluations','outbox_events','guest_links','guest_reviews','blind_profiles','audit_log']
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -288,11 +333,25 @@ BEGIN
   END LOOP;
 END $$;
 
--- Requisitions: tenant + exec tier gate (exec_band_L9 needs hr_exec_comp_authorized).
+-- Applications and pod submittals: tenant + pod ring-fence.
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['applications','ats_pod_submittals']
+  LOOP
+    EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+    EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
+    EXECUTE format('CREATE POLICY pod_isolation ON %I USING (tenant_id = app_tenant() AND (app_pod() IS NULL '
+                   'OR client_pod_id IS NULL OR client_pod_id = app_pod())) WITH CHECK (tenant_id = app_tenant())', t);
+  END LOOP;
+END $$;
+
+-- Requisitions: tenant + pod + exec tier gate (exec_band_L9 needs hr_exec_comp_authorized).
 ALTER TABLE requisitions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE requisitions FORCE ROW LEVEL SECURITY;
 CREATE POLICY req_isolation ON requisitions
-  USING (tenant_id = app_tenant() AND (confidentiality_tier <> 'exec_band_L9' OR app_exec_ok()))
+  USING (tenant_id = app_tenant() AND (confidentiality_tier <> 'exec_band_L9' OR app_exec_ok())
+         AND (app_pod() IS NULL OR client_pod_id IS NULL OR client_pod_id = app_pod()))
   WITH CHECK (tenant_id = app_tenant());
 
 -- Vector chunks: tenant + exec tier + pod ring-fence, applied BEFORE cosine scan.

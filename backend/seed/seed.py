@@ -6,6 +6,7 @@ plus generated CV PDFs. Everything is fictional.
 import hashlib
 import json
 import random
+import shutil
 import sys
 from pathlib import Path
 
@@ -18,13 +19,17 @@ sys.path.insert(0, str(ROOT))
 from app import audit                       # noqa: E402
 from app.config import OWNER_DSN            # noqa: E402
 from app.core.embedding import embed        # noqa: E402
+from app.core.pii import fold              # noqa: E402
 from app.db import Ctx                      # noqa: E402
-from seed.cv_factory import build_pdf, corrupt_file  # noqa: E402
+from seed.cv_factory import build_pdf, corrupt_file, scanned_cv  # noqa: E402
 
 CV_OUT = ROOT / "seed" / "cvs"
 
-TENANTS = [("ten_carbon_bank", "Carbon Bank Vietnam", "hcm_coupled"),
-           ("ten_silico_vn", "Silico Offshore Engineering Hub", "standalone")]
+# What differs per client is data here, not a code branch.
+TENANTS = [("ten_carbon_bank", "Carbon Bank Vietnam", "hcm_coupled",
+            json.dumps({"cost_guard": "confirm", "guest_brand": {"name": "Carbon Bank"}})),
+           ("ten_silico_vn", "Silico Offshore Engineering Hub", "standalone",
+            json.dumps({"cost_guard": "silent", "guest_brand": {"name": "Silico"}}))]
 
 USERS = [
     # user_id, tenant, name, email, role, pod, paid_seat, exec_ok
@@ -45,6 +50,11 @@ CB_SKILLS = ["Operational risk", "Basel III", "SBV Circular 09", "KRI/KPI", "RCS
 SI_SKILLS = ["Go", "Kubernetes", "PostgreSQL", "gRPC", "Distributed systems", "AWS"]
 
 
+def _ascii(person) -> str:
+    """ASCII file names survive zip tools and git on every OS; the worker restores the accents from the CV heading."""
+    return fold(person["full_name"]).replace(" ", "_")
+
+
 def mix(n_total, rng):
     """Archetype mix per batch (shows every band + edge cases)."""
     kinds = (["senior_multipage"] * 9 + ["strong_short"] * 6 + ["partial_fit"] * 10 + ["weak"] * 8 +
@@ -61,7 +71,7 @@ def main():
         cur = conn.cursor()
         cur.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO public;")
         cur.execute((ROOT / "app" / "schema.sql").read_text())
-        cur.executemany("INSERT INTO tenants VALUES (%s,%s,%s)", TENANTS)
+        cur.executemany("INSERT INTO tenants VALUES (%s,%s,%s,%s)", TENANTS)
         cur.executemany("INSERT INTO users VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", USERS)
 
         # PeopleCore (Carbon Bank only)
@@ -74,6 +84,9 @@ def main():
             ("POS-CB-4420", "ten_carbon_bank", "ORG-CB-BR01", "Branch Credit Officer", "GL-CB-2026-RETAIL-11", True, "standard"),
             ("POS-CB-4430", "ten_carbon_bank", "ORG-CB-BR01", "Teller (frozen)", "GL-CB-2026-RETAIL-12", False, "standard"),
             ("POS-CB-9901", "ten_carbon_bank", "ORG-CB-EXEC", "VP Treasury & ALM (Confidential)", "GL-CB-2026-EXEC-L9", True, "exec_band_L9")])
+        cur.executemany("UPDATE hcm_positions SET budget_max_vnd=%s WHERE position_id=%s", [
+            (60_000_000, "POS-CB-4410"), (30_000_000, "POS-CB-4420"), (12_000_000, "POS-CB-4430"),
+            (420_000_000, "POS-CB-9901")])
         cur.execute("INSERT INTO approval_policies VALUES (%s,%s,%s,%s)",
                     ("POL-CB-MATRIX-V1", "ten_carbon_bank", CB_DAG["name"], json.dumps(CB_DAG)))
 
@@ -93,6 +106,9 @@ def main():
              8, "pod_eu_insurtech", None, None, "standard", "OPEN", 2),
             ("REQ-SI-315", "ten_silico_vn", "REQ-SIL-2026-315", "Senior Rust Payments Engineer",
              ["Rust", "PostgreSQL", "Kafka"], 6, "pod_us_stripe_clone", None, None, "standard", "OPEN", 5),
+            # same talent pool, rival client pod: proves the blind multi-pod lock
+            ("REQ-SI-318", "ten_silico_vn", "REQ-SIL-2026-318", "Senior Go Platform Engineer (Payments)",
+             ["Go", "Kubernetes", "PostgreSQL"], 5, "pod_us_stripe_clone", None, None, "standard", "OPEN", 1),
         ]
         for (rid, ten, code, title, skills, miny, pod, pos, org, tier, status, ago) in reqs:
             check = ({"adapter": "PeopleCoreAdapter", "position_ref": pos, "org_unit_ref": org, "ok": True}
@@ -128,6 +144,8 @@ def main():
                                     {"requisition_id": rid, "node": node["key"], "seed": True},
                                     actor_id="u_branch01" if node["key"] == "branch_manager" else "guest:Risk Committee",
                                     actor_role=node["role"])
+        cur.execute("UPDATE requisitions SET offer_salary_vnd=52000000 WHERE requisition_id='REQ-CB-089'")
+        cur.execute("UPDATE requisitions SET offer_salary_vnd=28000000 WHERE requisition_id='REQ-CB-101'")
         cur.execute("UPDATE approval_tasks SET decided_at = created_at + interval '20 hours' WHERE decided_at IS NOT NULL")
 
         # ---- CVs
@@ -136,15 +154,19 @@ def main():
                                                                           "pod_eu_insurtech", "tech", 45)]
         for rid, ten, pod, domain, n in batches:
             out_dir = CV_OUT / rid
-            out_dir.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(out_dir, ignore_errors=True)
+            out_dir.mkdir(parents=True)
             kinds = mix(n, rng)
             files = []
             for i, k in enumerate(kinds):
                 person, data = build_pdf(rng, domain, k)
-                files.append((person, data, f"{i + 1:02d}_{person['full_name'].replace(' ', '_')}.pdf", k))
+                files.append((person, data, f"{i + 1:02d}_{_ascii(person)}.pdf", k))
             # duplicate (same bytes, re-submitted from a second job board) and a corrupt scanner export
             dup = files[0]
-            files.append((dup[0], dup[1], f"{n - 1:02d}_{dup[0]['full_name'].replace(' ', '_')}_ITviec_copy.pdf", "duplicate"))
+            files.append((dup[0], dup[1], f"{n - 1:02d}_{_ascii(dup[0])}_ITviec_copy.pdf", "duplicate"))
+            if domain == "bank":
+                sp, sdata = scanned_cv(random.Random(9))
+                files.append((sp, sdata, f"{n + 1:02d}_{_ascii(sp)}_scan.pdf", "scanned_cv"))
             cp, cdata = corrupt_file()
             files.append((cp, cdata, f"{n:02d}_Scan_0012.pdf", "corrupt"))
             manifest = []
@@ -162,6 +184,18 @@ def main():
                             "VALUES (%s,%s,%s,%s,%s)", (ten, rid, cand, doc, pod))
                 manifest.append({"file": fn, "archetype": k})
             (out_dir / "MANIFEST.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False))
+
+        # ---- two bench engineers rolling off, and five engineers both pods are pitching
+        cur.execute("SELECT a.candidate_id, a.doc_id FROM applications a JOIN documents d USING (doc_id) "
+                    "WHERE a.requisition_id='REQ-SI-311' AND d.filename NOT LIKE '%%copy%%' AND d.filename NOT LIKE '%%Scan%%' "
+                    "ORDER BY length(d.content) DESC, d.filename LIMIT 5")
+        shared = cur.fetchall()
+        for i, x in enumerate(shared):
+            cur.execute("INSERT INTO applications (tenant_id, requisition_id, candidate_id, doc_id, client_pod_id) "
+                        "VALUES ('ten_silico_vn','REQ-SI-318',%s,%s,'pod_us_stripe_clone')", (x["candidate_id"], x["doc_id"]))
+            if i < 2:
+                cur.execute("UPDATE candidates SET source_type='internal_bench', bench_rolloff_date=current_date + %s "
+                            "WHERE candidate_id=%s", (14 + 7 * i, x["candidate_id"]))
 
         # ---- talent pool chunks (incl. the two leak cases from the data room seed)
         chunks = [

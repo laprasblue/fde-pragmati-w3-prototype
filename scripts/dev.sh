@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run without Docker (needs local PostgreSQL 15/16 with pgvector, Redis 7, Python 3.11+, Node 20+).
+# Run without Docker (needs local PostgreSQL 15/16 with pgvector, Redis 7, Python 3.11+, Node 20+,
+# and tesseract with the vie language pack for scanned CVs).
 # Creates DB role "pragmati" (superuser, owner) first:  createuser -s pragmati -P ; createdb -O pragmati pragmati
 set -euo pipefail
 cd "$(dirname "$0")/.."

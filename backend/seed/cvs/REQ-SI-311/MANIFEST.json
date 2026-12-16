@@ -1,146 +1,146 @@
 [
  {
-  "file": "01_Phạm_Minh_Nam.pdf",
+  "file": "01_Pham_Minh_Nam.pdf",
   "archetype": "strong_short"
  },
  {
-  "file": "02_Nguyễn_Hoàng_Mai.pdf",
+  "file": "02_Nguyen_Hoang_Mai.pdf",
   "archetype": "partial_fit"
  },
  {
-  "file": "03_Đỗ_Thanh_Khánh.pdf",
+  "file": "03_Do_Thanh_Khanh.pdf",
   "archetype": "partial_fit"
  },
  {
-  "file": "04_Hoàng_Thị_Phúc.pdf",
+  "file": "04_Hoang_Thi_Phuc.pdf",
   "archetype": "weak"
  },
  {
-  "file": "05_Ngô_Ngọc_Phúc.pdf",
+  "file": "05_Ngo_Ngoc_Phuc.pdf",
   "archetype": "strong_short"
  },
  {
-  "file": "06_Đặng_Hoàng_Nhi.pdf",
+  "file": "06_Dang_Hoang_Nhi.pdf",
   "archetype": "partial_fit"
  },
  {
-  "file": "07_Đỗ_Quốc_Trang.pdf",
+  "file": "07_Do_Quoc_Trang.pdf",
   "archetype": "weak"
  },
  {
-  "file": "08_Vũ_Hoàng_Nam.pdf",
+  "file": "08_Vu_Hoang_Nam.pdf",
   "archetype": "senior_multipage"
  },
  {
-  "file": "09_Vũ_Ngọc_Khánh.pdf",
+  "file": "09_Vu_Ngoc_Khanh.pdf",
   "archetype": "partial_fit"
  },
  {
-  "file": "10_Lê_Anh_Quân.pdf",
+  "file": "10_Le_Anh_Quan.pdf",
   "archetype": "weak"
  },
  {
-  "file": "11_Ngô_Hữu_Long.pdf",
+  "file": "11_Ngo_Huu_Long.pdf",
   "archetype": "senior_multipage"
  },
  {
-  "file": "12_Phạm_Ngọc_Thịnh.pdf",
+  "file": "12_Pham_Ngoc_Thinh.pdf",
   "archetype": "weak"
  },
  {
-  "file": "13_Bùi_Gia_Thịnh.pdf",
+  "file": "13_Bui_Gia_Thinh.pdf",
   "archetype": "partial_fit"
  },
  {
-  "file": "14_Phan_Hoàng_Nhi.pdf",
+  "file": "14_Phan_Hoang_Nhi.pdf",
   "archetype": "senior_multipage"
  },
  {
-  "file": "15_Võ_Quốc_Sơn.pdf",
+  "file": "15_Vo_Quoc_Son.pdf",
   "archetype": "partial_fit"
  },
  {
-  "file": "16_Đặng_Đức_Ngân.pdf",
+  "file": "16_Dang_Duc_Ngan.pdf",
   "archetype": "partial_fit"
  },
  {
-  "file": "17_Hoàng_Thanh_Tuấn.pdf",
+  "file": "17_Hoang_Thanh_Tuan.pdf",
   "archetype": "partial_fit"
  },
  {
-  "file": "18_Trần_Gia_Sơn.pdf",
+  "file": "18_Tran_Gia_Son.pdf",
   "archetype": "partial_fit"
  },
  {
-  "file": "19_Lê_Ngọc_Bình.pdf",
+  "file": "19_Le_Ngoc_Binh.pdf",
   "archetype": "partial_fit"
  },
  {
-  "file": "20_Hồ_Đức_Tuấn.pdf",
+  "file": "20_Ho_Duc_Tuan.pdf",
   "archetype": "senior_multipage"
  },
  {
-  "file": "21_Vũ_Thị_Huy.pdf",
+  "file": "21_Vu_Thi_Huy.pdf",
   "archetype": "senior_multipage"
  },
  {
-  "file": "22_Nguyễn_Anh_Huy.pdf",
+  "file": "22_Nguyen_Anh_Huy.pdf",
   "archetype": "senior_multipage"
  },
  {
-  "file": "23_Huỳnh_Hữu_Bình.pdf",
+  "file": "23_Huynh_Huu_Binh.pdf",
   "archetype": "strong_short"
  },
  {
-  "file": "24_Đỗ_Hoàng_Bình.pdf",
+  "file": "24_Do_Hoang_Binh.pdf",
   "archetype": "senior_multipage"
  },
  {
-  "file": "25_Dương_Văn_Nhi.pdf",
+  "file": "25_Duong_Van_Nhi.pdf",
   "archetype": "strong_short"
  },
  {
-  "file": "26_Vũ_Đức_Long.pdf",
+  "file": "26_Vu_Duc_Long.pdf",
   "archetype": "senior_multipage"
  },
  {
-  "file": "27_Võ_Thị_Khoa.pdf",
+  "file": "27_Vo_Thi_Khoa.pdf",
   "archetype": "senior_multipage"
  },
  {
-  "file": "28_Huỳnh_Đức_Long.pdf",
+  "file": "28_Huynh_Duc_Long.pdf",
   "archetype": "injection"
  },
  {
-  "file": "29_Lê_Bảo_Hà.pdf",
+  "file": "29_Le_Bao_Ha.pdf",
   "archetype": "weak"
  },
  {
-  "file": "30_Đỗ_Ngọc_Đạt.pdf",
+  "file": "30_Do_Ngoc_Dat.pdf",
   "archetype": "weak"
  },
  {
-  "file": "31_Trần_Thanh_Quân.pdf",
+  "file": "31_Tran_Thanh_Quan.pdf",
   "archetype": "weak"
  },
  {
-  "file": "32_Dương_Anh_Nam.pdf",
+  "file": "32_Duong_Anh_Nam.pdf",
   "archetype": "weak"
  },
  {
-  "file": "33_Lê_Anh_Mai.pdf",
+  "file": "33_Le_Anh_Mai.pdf",
   "archetype": "weak"
  },
  {
-  "file": "34_Dương_Văn_Tuấn.pdf",
+  "file": "34_Duong_Van_Tuan.pdf",
   "archetype": "weak"
  },
  {
-  "file": "35_Huỳnh_Bảo_Linh.pdf",
+  "file": "35_Huynh_Bao_Linh.pdf",
   "archetype": "senior_multipage"
  },
  {
-  "file": "36_Võ_Bảo_Ngân.pdf",
+  "file": "36_Vo_Bao_Ngan.pdf",
   "archetype": "senior_multipage"
  },
  {
@@ -148,31 +148,31 @@
   "archetype": "partial_fit"
  },
  {
-  "file": "38_Đỗ_Thanh_Đạt.pdf",
+  "file": "38_Do_Thanh_Dat.pdf",
   "archetype": "weak"
  },
  {
-  "file": "39_Lê_Bảo_Thảo.pdf",
+  "file": "39_Le_Bao_Thao.pdf",
   "archetype": "partial_fit"
  },
  {
-  "file": "40_Phan_Gia_Tâm.pdf",
+  "file": "40_Phan_Gia_Tam.pdf",
   "archetype": "strong_short"
  },
  {
-  "file": "41_Võ_Hoàng_Mai.pdf",
+  "file": "41_Vo_Hoang_Mai.pdf",
   "archetype": "scanned_page"
  },
  {
-  "file": "42_Hồ_Thị_Tuấn.pdf",
+  "file": "42_Ho_Thi_Tuan.pdf",
   "archetype": "strong_short"
  },
  {
-  "file": "43_Phạm_Thị_Trang.pdf",
+  "file": "43_Pham_Thi_Trang.pdf",
   "archetype": "partial_fit"
  },
  {
-  "file": "44_Phạm_Minh_Nam_ITviec_copy.pdf",
+  "file": "44_Pham_Minh_Nam_ITviec_copy.pdf",
   "archetype": "duplicate"
  },
  {

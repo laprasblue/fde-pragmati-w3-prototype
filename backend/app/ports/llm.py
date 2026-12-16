@@ -1,6 +1,6 @@
 """ModelPort + mock adapter + circuit breaker.
 
-The real adapter would call a compact extraction model and a frontier reranker over HTTPS.
+Tiering: deterministic parse + embedding for every new CV, local reranker per batch, frontier LLM on top-K only.
 The mock keeps the same contract, cost and latency profile so FinOps telemetry is meaningful.
 Outage can be simulated per tenant (Redis key) to demo the deterministic fallback.
 """
@@ -62,7 +62,7 @@ def outage_key(tenant_id: str) -> str:
 
 
 class MockModelAdapter:
-    name_extract = "compact-extract-v1 (mock)"
+    name_extract = "tier1-parse-embed (mock)"
     name_rerank = "frontier-rerank-v1 (mock)"
 
     def __init__(self, tenant_id: str):

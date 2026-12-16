@@ -24,6 +24,9 @@ ALLOWED_EVENTS = {
     # SI-F5 anonymize & share
     "anon.profile_generated", "anon.export_blocked", "guest.link_created", "guest.link_opened",
     "guest.review_submitted", "guest.link_revoked", "guest.link_denied",
+    # FinOps guard, freeze, multi-pod lock, outbox (clean data room v2.0)
+    "finops.confirm_required", "finops.batch_confirmed", "req.frozen",
+    "pod.submittal_changed", "pod.collision_blocked", "outbox.delivered", "outbox.held",
     # UI
     "ui.view_opened", "ui.filter_changed",
 }

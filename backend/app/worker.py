@@ -10,7 +10,7 @@ import time
 from typing import Dict
 
 from . import telemetry
-from .config import CACHE_TTL_SEC, COST_RERANK_PER_CV, QUEUE_KEY, RERANK_TOP_K
+from .config import CACHE_TTL_SEC, COST_LOCAL_RERANK_BATCH, COST_RERANK_PER_CV, QUEUE_KEY, RERANK_TOP_K
 from .core import pii
 from .core import screening as sc
 from .db import Ctx, tx
@@ -31,6 +31,9 @@ def _profile_from_pdf(content: bytes, candidate_name: str, tenant_id: str):
         t, f = pii.redact(p, [candidate_name])
         redacted.append(t)
         n_pii += len(f)
+    # Upload only knows the (ASCII) file name; the CV heading has the real spelling ("Pham" -> "Phạm").
+    heading = next((ln.strip() for ln in "\n".join(pages).splitlines() if ln.strip()), "")
+    display_name = heading if pii.fold(heading).lower() == pii.fold(candidate_name).lower() else None
     breaker = llm.CircuitBreaker(tenant_id)
     fallback, tripped = False, False
     if breaker.is_open():
@@ -44,14 +47,16 @@ def _profile_from_pdf(content: bytes, candidate_name: str, tenant_id: str):
             tripped = breaker.record(False)
             out = llm.fallback_profile(redacted)
             fallback = True
-    legacy_text = "\n".join(pages)[:sc.LEGACY_MAX_CHARS]
+    # the old pipeline: first 4,096 characters of the text layer, no OCR
+    legacy_text = "\n".join(p for i, p in enumerate(pages) if i not in ex.ocr_idx)[:sc.LEGACY_MAX_CHARS]
     profile = {
         "skills_found": out["skills_found"], "years_exp": out["years_exp"], "model": out["model"],
         "pages_total": ex.pages_total, "pages_parsed": ex.pages_parsed, "chars": ex.chars,
         "partial": ex.partial, "injection_flag": injected, "pii_redacted_count": n_pii,
+        "ocr_pages": ex.ocr_pages,
         "legacy_skills": sc.find_skills([legacy_text]), "legacy_years": sc.find_years(legacy_text),
     }
-    return profile, out["cost_usd"], fallback, tripped
+    return profile, out["cost_usd"], fallback, tripped, display_name
 
 
 def process_item(msg: Dict) -> None:
@@ -76,16 +81,17 @@ def process_item(msg: Dict) -> None:
     content = bytes(row["content"])
     ex_key = f"ex:{ctx.tenant_id}:{row['sha256']}"          # tenant-scoped: no cross-tenant cache bleed
     sc_key = f"sc:{ctx.tenant_id}:{row['jd_hash']}:{row['sha256']}"
-    cost, fallback, tripped, error = 0.0, False, False, None
+    cost, fallback, tripped, error, display_name = 0.0, False, False, None, None
     profile = llm.cache_get(ex_key)
     ex_hit = profile is not None
     if not ex_hit:
         try:
-            profile, cost, fallback, tripped = _profile_from_pdf(content, row["full_name"], ctx.tenant_id)
+            profile, cost, fallback, tripped, display_name = _profile_from_pdf(content, row["full_name"], ctx.tenant_id)
             if not fallback:
                 llm.cache_set(ex_key, profile, CACHE_TTL_SEC)
         except Exception as e:  # unreadable / corrupt file
             error = f"parse_error: {type(e).__name__}"
+            llm.cache_set(f"bad:{ctx.tenant_id}:{row['sha256']}", {"error": error}, CACHE_TTL_SEC)
             profile = None
 
     score_hit = False
@@ -100,7 +106,7 @@ def process_item(msg: Dict) -> None:
         legacy, _, _ = sc.score_profile(profile["legacy_skills"], profile["legacy_years"],
                                         row["required_skills"], float(row["min_years"]))
         b = sc.band(score)
-        sugg = sc.ai_suggestion(b, profile["partial"])
+        sugg = sc.ai_suggestion(b, profile["partial"], bool(profile.get("ocr_pages")))
     else:
         score = legacy = None
         citations, missing = [], list(row["required_skills"])
@@ -110,16 +116,18 @@ def process_item(msg: Dict) -> None:
     with tx(ctx) as cur:
         cur.execute(
             "INSERT INTO evaluations (tenant_id, run_id, application_id, score, band, ai_suggestion, legacy_score_4096, "
-            "pages_total, pages_parsed, chars_parsed, partial_extraction, years_exp, citations, missing, injection_flag, "
+            "pages_total, pages_parsed, chars_parsed, partial_extraction, ocr_pages, years_exp, citations, missing, injection_flag, "
             "pii_redacted_count, extraction_cache_hit, score_cache_hit, cost_usd, model, fallback, latency_ms, error) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING eval_id",
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING eval_id",
             (ctx.tenant_id, msg["run_id"], row["application_id"], score, b, sugg, legacy,
              profile and profile["pages_total"], profile and profile["pages_parsed"], profile and profile["chars"],
-             bool(profile and profile["partial"]), profile and profile["years_exp"], json.dumps(citations),
+             bool(profile and profile["partial"]), (profile or {}).get("ocr_pages", 0), profile and profile["years_exp"], json.dumps(citations),
              json.dumps(missing), bool(profile and profile["injection_flag"]),
              (profile or {}).get("pii_redacted_count", 0), ex_hit, score_hit, cost,
              (profile or {}).get("model") if not ex_hit else "cache", fallback, latency_ms, error))
         eval_id = cur.fetchone()["eval_id"]
+        if display_name:
+            cur.execute("UPDATE candidates SET full_name=%s WHERE candidate_id=%s", (display_name, row["candidate_id"]))
         cur.execute("UPDATE applications SET latest_eval_id=%s WHERE application_id=%s", (eval_id, row["application_id"]))
         cur.execute(
             "UPDATE screening_runs SET done = done + %s, failed = failed + %s, "
@@ -144,19 +152,23 @@ def process_item(msg: Dict) -> None:
 
 
 def finalize_run(ctx: Ctx, run_id: str) -> None:
-    """Tiered routing: frontier rerank only for top-K fresh (non-cached) candidates with score >= 0.55."""
+    """Tiered routing: local rerank once per batch that has new CVs, frontier LLM only for the top-K new CVs.
+    A filter, weight or JD edit re-sorts the cached skill profiles, so it costs $0."""
     with tx(ctx) as cur:
         cur.execute("SELECT status FROM screening_runs WHERE run_id=%s FOR UPDATE", (run_id,))
         if cur.fetchone()["status"] == "DONE":
             return
         cur.execute(
-            "SELECT eval_id FROM evaluations WHERE run_id=%s AND NOT score_cache_hit AND NOT fallback "
+            "SELECT eval_id FROM evaluations WHERE run_id=%s AND NOT extraction_cache_hit AND NOT fallback "
             "AND score >= 0.55 ORDER BY score DESC LIMIT %s", (run_id, RERANK_TOP_K))
         ids = [r["eval_id"] for r in cur.fetchall()]
         if ids:
             cur.execute("UPDATE evaluations SET cost_usd = cost_usd + %s WHERE eval_id = ANY(%s)",
                         (COST_RERANK_PER_CV, ids))
-        rerank = round(len(ids) * COST_RERANK_PER_CV, 4)
+        cur.execute("SELECT count(*) AS n FROM evaluations WHERE run_id=%s AND NOT extraction_cache_hit "
+                    "AND NOT fallback AND error IS NULL", (run_id,))
+        fresh = cur.fetchone()["n"]
+        rerank = round(len(ids) * COST_RERANK_PER_CV + (COST_LOCAL_RERANK_BATCH if fresh else 0), 4)
         cur.execute("UPDATE screening_runs SET cost_usd = cost_usd + %s, status='DONE', finished_at=now() "
                     "WHERE run_id=%s RETURNING *, extract(epoch from (finished_at - created_at)) AS dur",
                     (rerank, run_id))

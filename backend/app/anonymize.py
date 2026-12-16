@@ -83,7 +83,7 @@ def build_blind_profile(pdf_bytes: bytes, full_name: str, alias: str, evaluation
         "ai_band": evaluation.get("band"),
         "pages_parsed": f"{evaluation.get('pages_parsed')}/{evaluation.get('pages_total')}",
         "masking_report": {"by_kind": report, "total": sum(report.values())},
-        "template": "Silico Blind Client Profile v1",
+        "template": "Silico blind profile",
     }
 
 
